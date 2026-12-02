@@ -617,6 +617,9 @@ services:
     volumes:
       - ${CONFIG_ROOT}/qbittorrent:/config
       - ${DOWNLOADS_ROOT}:/downloads
+      # Scratch space for unfinished torrents; qBittorrent only uses it once
+      # "Keep incomplete torrents in" is set to /incomplete-downloads in its UI.
+      - ${INCOMPLETE_ROOT:-${DOWNLOADS_ROOT}/incomplete}:/incomplete-downloads
     depends_on:
       gluetun:
         condition: service_healthy
@@ -646,7 +649,9 @@ services:
     volumes:
       - ${CONFIG_ROOT}/sabnzbd:/config
       - ${DOWNLOADS_ROOT}:/downloads
-      - ${DOWNLOADS_ROOT}/incomplete:/incomplete-downloads
+      # Download, repair and unpack scratch space: the heaviest write load in
+      # the stack, so INCOMPLETE_ROOT lets it live on a different disk.
+      - ${INCOMPLETE_ROOT:-${DOWNLOADS_ROOT}/incomplete}:/incomplete-downloads
     depends_on:
       gluetun:
         condition: service_healthy
@@ -763,13 +768,17 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6767/"]
+      # The ping endpoint answers without a login; "/" returns 401 once
+      # Bazarr authentication is enabled, which would mark it unhealthy.
+      test: ["CMD", "curl", "-f", "http://localhost:6767/api/system/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
 
   recyclarr:
-    image: ghcr.io/recyclarr/recyclarr:latest
+    # Upstream no longer publishes a "latest" tag; the major tag is the
+    # moving one, and a missing tag fails the whole stack's image pull.
+    image: ghcr.io/recyclarr/recyclarr:8
     container_name: recyclarr
     environment:
       - TZ=${TZ}
@@ -1334,7 +1343,10 @@ services:
       - ${PROMETHEUS_PORT:-9090}:9090
     volumes:
       - ${CONFIG_ROOT}/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
+      # Named volume by default. Set PROMETHEUS_DATA to an absolute host path
+      # to keep the metrics database on a chosen disk; the folder must be
+      # writable by uid 65534 (nobody), which Prometheus runs as.
+      - ${PROMETHEUS_DATA:-prometheus-data}:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.retention.time=30d'
@@ -1399,7 +1411,9 @@ services:
       - GF_INSTALL_PLUGINS=grafana-clock-panel
       - TZ=${TZ}
     volumes:
-      - grafana-data:/var/lib/grafana
+      # Named volume by default. Set GRAFANA_DATA to an absolute host path to
+      # choose the disk; the folder must be writable by uid 472 (grafana).
+      - ${GRAFANA_DATA:-grafana-data}:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     networks:
