@@ -25,7 +25,6 @@ KEEP=false
 [ "${1:-}" = "--keep" ] && KEEP=true
 
 DEPENDENTS="qbittorrent sabnzbd prowlarr radarr sonarr bazarr"
-GUARDED="qbittorrent sabnzbd prowlarr radarr sonarr"   # healthcheck checks eth0
 OTHER_PROJECT="other-joined other-stateful other-always-unhealthy"   # labelled
 LABELLED="$DEPENDENTS $OTHER_PROJECT"
 STACK_SERVICES="gluetun $DEPENDENTS docker-socket-proxy healer-read-proxy healer-write-proxy gluetun-healer"
@@ -103,9 +102,9 @@ none_reachable() {
   local endpoint
   for endpoint in $ENDPOINTS; do ! reachable "${endpoint%%=*}" || return 1; done
 }
-all_guarded_are() {
+all_dependents_are() {
   local name
-  for name in $GUARDED; do is_health "$name" "$1" || return 1; done
+  for name in $DEPENDENTS; do is_health "$name" "$1" || return 1; done
 }
 healer_log_since() { # healer_log_since <timestamp|all>
   if [ "$1" = all ]; then inner logs gluetun-healer 2>&1; else inner logs --since "$1" gluetun-healer 2>&1; fi
@@ -178,8 +177,7 @@ quiet other_compose up -d --quiet-pull
 info "inner Docker $(inner version --format '{{.Server.Version}}'), Compose $(docker exec "$SANDBOX" docker compose version --short)"
 
 section "1. Baseline"
-check "the five dependents with the eth0 check report healthy" wait_until 120 all_guarded_are healthy
-check "bazarr reports healthy" wait_until 60 is_health bazarr healthy
+check "the six dependents report healthy" wait_until 120 all_dependents_are healthy
 # shellcheck disable=SC2086
 check "every labelled container shares gluetun's namespace and answers on its published port" wait_until 60 recovered $LABELLED
 check "healer reports healthy" wait_until 30 is_health gluetun-healer healthy
@@ -240,8 +238,7 @@ since="$(now_stamp)"
 inner exec gluetun touch /tmp/force-unhealthy
 inner restart gluetun >/dev/null
 check "published ports stop answering" wait_until 10 none_reachable
-check "dependents with the eth0 check turn unhealthy" wait_until 60 all_guarded_are unhealthy
-info "bazarr, whose healthcheck this branch leaves alone, reports: $(health bazarr)"
+check "all six dependents turn unhealthy (their healthchecks require eth0)" wait_until 60 all_dependents_are unhealthy
 info "curl localhost inside orphaned sonarr still answers: HTTP $(inner exec sonarr curl -s -o /dev/null -w '%{http_code}' http://localhost:8989/ping || true)"
 inner restart gluetun >/dev/null; sleep 5
 inner restart gluetun >/dev/null   # a crash-looping gluetun must not drag dependents along
@@ -255,7 +252,7 @@ inner exec gluetun rm /tmp/force-unhealthy
 expect_recovery 90 "after gluetun finally turns healthy" $LABELLED
 # shellcheck disable=SC2086
 expect_each_healed_once "$since" restart $LABELLED
-check "dependents report healthy again" wait_until 90 all_guarded_are healthy
+check "dependents report healthy again" wait_until 90 all_dependents_are healthy
 check "healer reports healthy again" wait_until 30 is_health gluetun-healer healthy
 
 section "5. A dependent whose start failed while gluetun was down, and one stopped on purpose"
@@ -344,7 +341,7 @@ for kind in clean hard; do
   since="$(now_stamp)"
   # shellcheck disable=SC2086
   expect_recovery 180 "after a $kind reboot" $LABELLED
-  check "dependents report healthy" wait_until 120 all_guarded_are healthy
+  check "dependents report healthy" wait_until 120 all_dependents_are healthy
   check "healer reports healthy" wait_until 60 is_health gluetun-healer healthy
   info "healer actions after the $kind reboot: $(count_log "$since" HEALING)"
 done

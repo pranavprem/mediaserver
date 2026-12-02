@@ -770,7 +770,7 @@ services:
     healthcheck:
       # The ping endpoint answers without a login; "/" returns 401 once
       # Bazarr authentication is enabled, which would mark it unhealthy.
-      test: ["CMD", "curl", "-f", "http://localhost:6767/api/system/ping"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:6767/api/system/ping"]
       interval: 30s
       timeout: 10s
       retries: 3

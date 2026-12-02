@@ -94,7 +94,7 @@ Nothing is touched until gluetun is running **and healthy**. Only label containe
 
 Nothing sends a notification when a container reports unhealthy; it shows in Portainer and `docker ps`.
 
-**Healthchecks.** qBittorrent, SABnzbd, Prowlarr, Radarr and Sonarr also check that gluetun's `eth0` interface is present. On a stranded container the app still answers on `localhost`, which is why they used to report healthy while unreachable.
+**Healthchecks.** qBittorrent, SABnzbd, Prowlarr, Radarr, Sonarr and Bazarr also check that gluetun's `eth0` interface is present. On a stranded container the app still answers on `localhost`, which is why they used to report healthy while unreachable.
 
 **A container from another compose project** that joins with `network_mode: "container:gluetun"` opts in with the label. The healthcheck line is optional and only makes its status honest:
 
