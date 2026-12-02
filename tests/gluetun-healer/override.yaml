@@ -1,0 +1,37 @@
+# Test-only overrides for tests/gluetun-healer/run.sh. The services, the healer
+# script, the proxies and the dependents' healthchecks all come unchanged from
+# docker-compose.yaml; this file only makes the timing short and gives the test
+# a switch for gluetun's health.
+services:
+  gluetun:
+    environment:
+      # Changing this value changes gluetun's config, which makes Compose
+      # recreate it the way a new image would.
+      - GLUETUN_TEST_BUMP=${GLUETUN_TEST_BUMP:-0}
+    healthcheck:
+      # gluetun cannot connect with a made-up key, so its real healthcheck
+      # never passes. The test flips health by creating or removing this file.
+      test: ["CMD-SHELL", "test ! -e /tmp/force-unhealthy"]
+      interval: 2s
+      timeout: 2s
+      retries: 1
+      start_period: 0s
+
+  gluetun-healer:
+    environment:
+      - POLL_SECONDS=3
+      - ALERT_AFTER_SECONDS=45
+    healthcheck:
+      interval: 3s
+      start_period: 5s
+
+  qbittorrent: &fast_healthcheck
+    healthcheck:
+      interval: 5s
+      timeout: 4s
+      retries: 3
+  sabnzbd: *fast_healthcheck
+  prowlarr: *fast_healthcheck
+  radarr: *fast_healthcheck
+  sonarr: *fast_healthcheck
+  bazarr: *fast_healthcheck

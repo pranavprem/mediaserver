@@ -1,0 +1,91 @@
+# A second compose project, standing in for a stack kept in another repository
+# whose containers join this stack's gluetun by container name.
+name: otherstack
+
+services:
+  # Shares gluetun's network and opts in to recovery with the label. It has no
+  # healthcheck, to show that recovery does not depend on one.
+  joined:
+    image: traefik/whoami:latest
+    container_name: other-joined
+    command: ["--port", "6969"]
+    network_mode: "container:gluetun"
+    labels:
+      - "gluetun-healer.enable=true"
+    restart: unless-stopped
+
+  # Labelled, with every kind of mount plus settings that must survive being
+  # recreated by the healer.
+  stateful:
+    image: alpine:latest
+    container_name: other-stateful
+    command: ["sleep", "infinity"]
+    init: true
+    network_mode: "container:gluetun"
+    environment:
+      - MARKER=kept
+    labels:
+      - "gluetun-healer.enable=true"
+    volumes:
+      - /data-anonymous
+      - other-named:/data-named
+      - /srv/test/other:/data-bound
+    restart: unless-stopped
+
+  # Shares gluetun's network but does not carry the label: must be left alone.
+  unlabelled:
+    image: traefik/whoami:latest
+    container_name: other-unlabelled
+    command: ["--port", "6968"]
+    network_mode: "container:gluetun"
+    restart: unless-stopped
+
+  # Labelled and permanently unhealthy for a reason that has nothing to do
+  # with the network. Restarting it would never help, so it must not be
+  # restarted unless it is also on an old namespace.
+  always-unhealthy:
+    image: alpine:latest
+    container_name: other-always-unhealthy
+    command: ["sleep", "infinity"]
+    init: true
+    network_mode: "container:gluetun"
+    labels:
+      - "gluetun-healer.enable=true"
+    healthcheck:
+      test: ["CMD", "false"]
+      interval: 3s
+      retries: 1
+    restart: unless-stopped
+
+  # A container with its own network, and a labelled sidecar that shares THAT
+  # network rather than gluetun's. The label is a mistake here, and the healer
+  # must never restart the sidecar, let alone recreate it onto gluetun.
+  standalone:
+    image: alpine:latest
+    container_name: other-standalone
+    command: ["sleep", "infinity"]
+    init: true
+    restart: unless-stopped
+
+  sidecar:
+    image: alpine:latest
+    container_name: other-sidecar
+    command: ["sleep", "infinity"]
+    init: true
+    network_mode: "service:standalone"
+    labels:
+      - "gluetun-healer.enable=true"
+    restart: unless-stopped
+
+  # Carries the label but has its own network: must be ignored.
+  mislabelled:
+    image: alpine:latest
+    container_name: other-mislabelled
+    command: ["sleep", "infinity"]
+    init: true
+    labels:
+      - "gluetun-healer.enable=true"
+    restart: unless-stopped
+
+volumes:
+  other-named:

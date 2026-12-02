@@ -68,6 +68,507 @@ services:
       retries: 5
       start_period: 60s
 
+  # ─── Gluetun namespace recovery ───
+  # Every restart of gluetun gives it a new network namespace. Containers that
+  # share its network keep running on the old, dead one: their published ports
+  # refuse connections while Docker still lists them as up. gluetun-healer
+  # restarts exactly those containers, once gluetun is healthy again.
+  #
+  # It selects containers by the label gluetun-healer.enable=true, on any
+  # compose project, so a container that joins from another project with
+  # network_mode: "container:gluetun" only has to carry the label. Label only
+  # containers that share THIS gluetun.
+  #
+  # The healer does not mount the Docker socket. It talks to two proxies of
+  # its own, on a network nothing else is attached to and that has no route
+  # out:
+  #   healer-read-proxy   GET on /containers only. Like Dozzle's proxy this
+  #                       exposes every container's environment, so the healer
+  #                       can read every secret in the stack.
+  #   healer-write-proxy  start/stop/restart/kill of ANY container, and nothing
+  #                       else (no create, exec, remove, images or volumes),
+  #                       unless GLUETUN_HEALER_RECREATE is turned on below.
+  healer-read-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: healer-read-proxy
+    environment:
+      - CONTAINERS=1
+      - EVENTS=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - healer-proxy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  healer-write-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: healer-write-proxy
+    environment:
+      # POST=1 opens the write methods; with every API section off, only the
+      # ALLOW_* paths below get through.
+      - POST=1
+      - ALLOW_START=1
+      - ALLOW_RESTARTS=1
+      - EVENTS=0
+      # 0 or 1 only (any other number counts as 1). Off by default. At 1 this
+      # proxy passes every /containers call, including create, which is root
+      # on the host: the healer's own restrictions (unprivileged user,
+      # read-only filesystem, no route out) then no longer contain it, and the
+      # stack trusts the healer's image and its inline script the way it
+      # already trusts Watchtower. It is needed for one case: Docker ties a
+      # container to the gluetun container that existed when it was created,
+      # so after gluetun is REPLACED (a redeploy or image update, not a
+      # restart) a container from another compose project has to be
+      # recreated, and nothing else is there to do it.
+      - CONTAINERS=${GLUETUN_HEALER_RECREATE:-0}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - healer-proxy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  gluetun-healer:
+    image: python:3.13-alpine
+    container_name: gluetun-healer
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    environment:
+      - READ_API=healer-read-proxy:2375
+      - WRITE_API=healer-write-proxy:2375
+      - GLUETUN_CONTAINER=gluetun
+      - HEAL_LABEL=gluetun-healer.enable=true
+      - POLL_SECONDS=15
+      # Attempts per container for one gluetun start. A restart that worked is
+      # never repeated, so this only bounds the case where restarting does not
+      # help.
+      - MAX_ATTEMPTS=3
+      # How long a container may stay unrecovered before this container
+      # reports unhealthy.
+      - ALERT_AFTER_SECONDS=300
+      - ALLOW_RECREATE=${GLUETUN_HEALER_RECREATE:-0}
+    depends_on:
+      - healer-read-proxy
+      - healer-write-proxy
+    networks:
+      - healer-proxy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      # The script keeps pushing this deadline forward. It lapses when the
+      # script stops polling, cannot reach the Docker API, or has had a
+      # container waiting for recovery for longer than ALERT_AFTER_SECONDS.
+      test: ["CMD-SHELL", "[ \"$$(date +%s)\" -lt \"$$(cat /tmp/healthy-until)\" ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 1
+      start_period: 30s
+    # Inline because Portainer deploys this file alone; tests/gluetun-healer
+    # runs it. Standard library only, and no dollar signs (Compose would read
+    # them as variables).
+    entrypoint: ["python3", "-u", "-c"]
+    command:
+      - |
+        import contextlib
+        import http.client
+        import json
+        import os
+        import signal
+        import threading
+        import time
+        from urllib.parse import quote
+
+        READ_API = os.environ["READ_API"]
+        WRITE_API = os.environ["WRITE_API"]
+        GLUETUN = os.environ["GLUETUN_CONTAINER"]
+        LABEL = os.environ["HEAL_LABEL"]
+        POLL_SECONDS = int(os.environ["POLL_SECONDS"])
+        MAX_ATTEMPTS = int(os.environ["MAX_ATTEMPTS"])
+        ALERT_AFTER_SECONDS = int(os.environ["ALERT_AFTER_SECONDS"])
+        # Anything but 0 counts as on, which is how the write proxy reads the same value.
+        ALLOW_RECREATE = os.environ.get("ALLOW_RECREATE", "0") not in ("", "0")
+        PROJECT_LABEL = "com.docker.compose.project"
+        # Name given to a container while its replacement is being created.
+        PARKED_SUFFIX = "-replaced-by-gluetun-healer"
+        DEADLINE_FILE = "/tmp/healthy-until"
+
+
+        class ApiError(Exception):
+            pass
+
+
+        class NotFound(ApiError):
+            pass
+
+
+        def log(message):
+            print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, flush=True)
+
+
+        def api(host, method, path, body=None, timeout=30):
+            connection = http.client.HTTPConnection(host, timeout=timeout)
+            try:
+                payload = None if body is None else json.dumps(body)
+                headers = {} if body is None else {"Content-Type": "application/json"}
+                connection.request(method, path, payload, headers)
+                response = connection.getresponse()
+                text = response.read().decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as error:
+                raise ApiError(f"{method} {path} on {host} failed: {error}") from error
+            finally:
+                connection.close()
+            if response.status >= 400:
+                kind = NotFound if response.status == 404 else ApiError
+                # Docker answers with {"message": ...}; a proxy refusal is an HTML page.
+                detail = text.strip().splitlines()[0][:200] if text.strip() else ""
+                raise kind(f"{method} {path} on {host} answered HTTP {response.status} {detail}")
+            try:
+                return json.loads(text) if text.strip() else None
+            except ValueError as error:
+                raise ApiError(f"{method} {path} on {host} answered something that is not JSON") from error
+
+
+        def inspect(reference):
+            return api(READ_API, "GET", f"/containers/{quote(reference, safe='')}/json")
+
+
+        def labelled_ids():
+            filters = quote(json.dumps({"label": [LABEL]}))
+            return [entry["Id"] for entry in api(READ_API, "GET", f"/containers/json?all=1&filters={filters}")]
+
+
+        def started_key(container):
+            # Docker prints start times with a variable-length fraction of a second
+            # ("...:33.5Z"), so they cannot be compared as plain strings.
+            whole, _, fraction = container["State"]["StartedAt"].rstrip("Z").partition(".")
+            return whole, int((fraction + "000000000")[:9])
+
+
+        def gate_reason(gluetun):
+            # Nothing is touched until gluetun is running and healthy. A dependent
+            # restarted while gluetun is down cannot start at all and stays exited, and
+            # a crash-looping gluetun would otherwise drag every dependent through each
+            # of its restarts.
+            if gluetun is None:
+                return f"there is no container named {GLUETUN}"
+            state = gluetun["State"]
+            if state["Status"] != "running":
+                return f"{GLUETUN} is {state['Status']}"
+            # No healthcheck at all counts as healthy.
+            health = (state.get("Health") or {}).get("Status", "healthy")
+            if health != "healthy":
+                return f"{GLUETUN} is {health}"
+            return None
+
+
+        def needed_action(container, gluetun, stranded=False):
+            state = container["State"]
+            if container["Name"].endswith(PARKED_SUFFIX):
+                return "recreate", "an earlier recreate was interrupted"
+            if state["Status"] == "running":
+                if gluetun is None or gluetun["State"]["Status"] != "running":
+                    return "restart", f"{GLUETUN} is not running, so the network it was sharing is gone"
+                # A container that started before gluetun did is on the namespace of an
+                # earlier gluetun run. This does not look at the container's own
+                # healthcheck, so one that is unhealthy for another reason is left alone.
+                if started_key(container) < started_key(gluetun):
+                    return "restart", f"it started before {GLUETUN} did and is on the old network namespace"
+                if stranded:
+                    # Same conclusion without comparing clock times, for the case where
+                    # the host clock was set back in between.
+                    return "restart", f"{GLUETUN} restarted while it was running"
+            # Docker does not retry a start that failed because gluetun was down. A
+            # container someone stopped on purpose has no start error and stays stopped.
+            if state["Status"] in ("exited", "created") and state.get("Error"):
+                return "start", "its last start failed"
+            return None
+
+
+        def network_owner(container, gluetun):
+            """What the container's network mode points at: "current", "gone" or "other"."""
+            reference = container["HostConfig"]["NetworkMode"].split(":", 1)[1]
+            if gluetun and reference == gluetun["Id"]:
+                return "current"
+            try:
+                owner = inspect(reference)
+            except NotFound:
+                # Docker stores the owner as a container id, so a missing one is a
+                # gluetun container that has since been replaced.
+                return "gone"
+            return "current" if gluetun and owner["Id"] == gluetun["Id"] else "other"
+
+
+        def recreate_body(container, gluetun_id):
+            # What `docker inspect` returns is accepted back by the create endpoint,
+            # apart from fields Docker refuses on a container that borrows a network.
+            config = dict(container["Config"])
+            for refused in ("Hostname", "Domainname", "ExposedPorts", "MacAddress"):
+                config.pop(refused, None)
+            host_config = dict(container["HostConfig"])
+            host_config["NetworkMode"] = f"container:{gluetun_id}"
+            # Anonymous volumes have no name in the settings, so a plain re-create would
+            # start with empty ones. Point the new container at the volumes the old one
+            # is using, as Compose does when it recreates a container.
+            in_use = {
+                mount["Destination"]: mount["Name"]
+                for mount in container.get("Mounts") or []
+                if mount.get("Type") == "volume" and mount.get("Name")
+            }
+            mounts = [dict(mount) for mount in host_config.get("Mounts") or []]
+            for mount in mounts:
+                if mount.get("Type") == "volume" and not mount.get("Source") and mount.get("Target") in in_use:
+                    mount["Source"] = in_use[mount["Target"]]
+            binds = list(host_config.get("Binds") or [])
+            covered = {bind.split(":")[1] for bind in binds if ":" in bind} | {
+                mount.get("Target") for mount in mounts
+            }
+            # What is left are volumes the image declares and nothing else mentions.
+            binds += [f"{name}:{destination}" for destination, name in in_use.items() if destination not in covered]
+            host_config["Mounts"] = mounts
+            host_config["Binds"] = binds
+            return {**config, "HostConfig": host_config}
+
+
+        def existing_replacement(container, name):
+            try:
+                found = inspect(name)
+            except NotFound:
+                return None
+            # Docker also matches id prefixes, and something else may have taken the
+            # name meanwhile. Only a container with the same labels and image is ours.
+            same = (
+                found["Name"] == "/" + name
+                and found["Config"].get("Labels") == container["Config"].get("Labels")
+                and found["Image"] == container["Image"]
+            )
+            if not same:
+                raise ApiError(f"the name {name} is taken by a container that is not its replacement")
+            return found
+
+
+        def recreate(container, gluetun_id):
+            # Park the old container under another name, stop it, create and start its
+            # replacement, then remove the old one. After every single step the state
+            # is one the next poll recognises (a parked name, or a start error), so a
+            # run that is interrupted anywhere is picked up again instead of leaving a
+            # container that looks as if it had been stopped on purpose.
+            old_id = container["Id"]
+            current_name = container["Name"].lstrip("/")
+            name = current_name.removesuffix(PARKED_SUFFIX)
+            body = recreate_body(container, gluetun_id)
+            if current_name == name:
+                api(WRITE_API, "POST", f"/containers/{old_id}/rename?name={quote(name + PARKED_SUFFIX)}")
+            # Answers 304 when it is already stopped. Two copies must never run on the
+            # same volumes.
+            api(WRITE_API, "POST", f"/containers/{old_id}/stop", timeout=120)
+            replacement = existing_replacement(container, name)
+            new_id = replacement["Id"] if replacement else None
+            try:
+                if replacement is None:
+                    new_id = api(WRITE_API, "POST", f"/containers/create?name={quote(name)}", body)["Id"]
+                    # The settings were read from a container built on one image. If the
+                    # tag has moved on since, they may not fit the new image.
+                    if inspect(new_id)["Image"] != container["Image"]:
+                        raise ApiError(f"{body.get('Image')} now points at a different image; redeploy its stack")
+                api(WRITE_API, "POST", f"/containers/{new_id}/start", timeout=120)
+            except ApiError:
+                if replacement is None:
+                    # Put the original back under its name. Nothing is lost.
+                    if new_id:
+                        api(WRITE_API, "DELETE", f"/containers/{new_id}?force=1")
+                    # This start is expected to fail. It records a start error on the
+                    # container, which keeps it counted as unrecovered.
+                    with contextlib.suppress(ApiError):
+                        api(WRITE_API, "POST", f"/containers/{old_id}/start")
+                    api(WRITE_API, "POST", f"/containers/{old_id}/rename?name={quote(name)}")
+                raise
+            # Without v=1 the old container's volumes are kept; the new one uses them.
+            api(WRITE_API, "DELETE", f"/containers/{old_id}?force=1")
+
+
+        def heal(action, container, gluetun_id):
+            name = container["Name"].lstrip("/")
+            try:
+                if action == "recreate":
+                    recreate(container, gluetun_id)
+                else:
+                    api(WRITE_API, "POST", f"/containers/{container['Id']}/{action}", timeout=120)
+                log(f"DONE: {action} {name}")
+            except ApiError as error:
+                log(f"ERROR: could not {action} {name}: {error}")
+
+
+        class Healer:
+            def __init__(self):
+                self.counted_for = None
+                self.attempts = {}
+                self.said = set()
+                self.pending_since = None
+                self.pending = 0
+                # Start times of running containers at the last poll, and the ones that
+                # were running when gluetun last changed.
+                self.last_started = {}
+                self.stranded = {}
+
+            def say_once(self, key, message):
+                # Once per gluetun start instead of on every poll.
+                if key not in self.said:
+                    self.said.add(key)
+                    log(message)
+
+            def plan(self, container, gluetun, gate):
+                """Return the action to take now, or None. Counts unrecovered containers."""
+                stranded = self.stranded.get(container["Id"]) == container["State"]["StartedAt"]
+                needed = needed_action(container, gluetun, stranded)
+                if needed is None:
+                    return None
+                action, reason = needed
+                name = container["Name"].lstrip("/")
+                network_mode = container["HostConfig"]["NetworkMode"]
+                if not network_mode.startswith("container:"):
+                    self.say_once(
+                        ("mode", name),
+                        f"IGNORED: {name} carries the label but does not share another container's network "
+                        f"(network mode {network_mode})",
+                    )
+                    return None
+                owner = network_owner(container, gluetun)
+                if owner == "other":
+                    self.say_once(
+                        ("other", name),
+                        f"IGNORED: {name} has the label but shares the network of something other than {GLUETUN}",
+                    )
+                    return None
+                self.pending += 1
+                if gate:
+                    self.say_once(
+                        ("gate", name, gate), f"WAITING: {name} needs a {action} because {reason}, but {gate}"
+                    )
+                    return None
+                # Once gluetun has been replaced, a restart of a container tied to the
+                # old one fails and leaves it exited; it has to be recreated.
+                if owner == "gone" or action == "recreate":
+                    project = (container["Config"].get("Labels") or {}).get(PROJECT_LABEL)
+                    if project and project == (gluetun["Config"].get("Labels") or {}).get(PROJECT_LABEL):
+                        # The deploy that replaced gluetun recreates these itself, and
+                        # stepping in could collide with it.
+                        self.say_once(
+                            ("owner", name),
+                            f"BLOCKED: {name} is tied to an earlier {GLUETUN} container. "
+                            "Redeploy the stack so it is recreated",
+                        )
+                        return None
+                    if not ALLOW_RECREATE:
+                        self.say_once(
+                            ("owner", name),
+                            f"BLOCKED: {name} is tied to an earlier {GLUETUN} container and has to be recreated. "
+                            "Redeploy its stack, or set GLUETUN_HEALER_RECREATE=1 to have that done here",
+                        )
+                        return None
+                    if action != "recreate":
+                        action, reason = "recreate", f"it is tied to an earlier {GLUETUN} container"
+                attempt = self.attempts.get(container["Id"], 0)
+                if attempt >= MAX_ATTEMPTS:
+                    self.say_once(
+                        ("max", name),
+                        f"GAVE UP: {name} still needs a {action} after {MAX_ATTEMPTS} attempts. "
+                        f"No more attempts until {GLUETUN} or gluetun-healer restarts",
+                    )
+                    return None
+                self.attempts[container["Id"]] = attempt + 1
+                log(f"HEALING: {action} {name} because {reason} (attempt {attempt + 1} of {MAX_ATTEMPTS})")
+                return action
+
+            def reconcile(self):
+                ids = labelled_ids()
+                try:
+                    gluetun = inspect(GLUETUN)
+                except NotFound:
+                    gluetun = None
+                gate = gate_reason(gluetun)
+                started = gluetun["State"]["StartedAt"] if gluetun else None
+                if started != self.counted_for:
+                    self.counted_for, self.attempts, self.said = started, {}, set()
+                    # Whatever was running at the last poll was running before this
+                    # gluetun start.
+                    self.stranded.update(self.last_started)
+
+                self.pending = 0
+                if gluetun is None:
+                    # Without this a wrong GLUETUN_CONTAINER would idle here for ever
+                    # while reporting healthy.
+                    self.pending += 1
+                    self.say_once(("missing",), f"WAITING: {gate}")
+                self.last_started = {}
+                workers = []
+                for container_id in ids:
+                    try:
+                        container = inspect(container_id)
+                    except NotFound:
+                        continue
+                    if container["State"]["Status"] == "running":
+                        self.last_started[container_id] = container["State"]["StartedAt"]
+                    action = self.plan(container, gluetun, gate)
+                    if action:
+                        workers.append(threading.Thread(target=heal, args=(action, container, gluetun["Id"])))
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join()
+                # A container that has started again since is no longer stranded.
+                self.stranded = {
+                    container_id: started_at
+                    for container_id, started_at in self.stranded.items()
+                    if self.last_started.get(container_id) == started_at
+                }
+
+                now = int(time.time())
+                deadline = now + 4 * POLL_SECONDS
+                if self.pending == 0:
+                    if self.pending_since is not None:
+                        log(f"RECOVERED: every labelled container is on {GLUETUN}'s current network namespace")
+                    self.pending_since = None
+                else:
+                    if self.pending_since is None:
+                        self.pending_since = now
+                    deadline = min(deadline, self.pending_since + ALERT_AFTER_SECONDS)
+                with open(DEADLINE_FILE, "w") as deadline_file:
+                    deadline_file.write(str(deadline))
+
+
+        def main():
+            stop = threading.Event()
+            signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            signal.signal(signal.SIGINT, lambda *_: stop.set())
+            healer = Healer()
+            log(
+                f"Watching containers labelled {LABEL} that share {GLUETUN}'s network "
+                f"(every {POLL_SECONDS}s, recreate {'on' if ALLOW_RECREATE else 'off'})"
+            )
+            while not stop.is_set():
+                try:
+                    healer.reconcile()
+                except ApiError as error:
+                    log(f"ERROR: {error}")
+                except Exception as error:
+                    # Keep running on a bug rather than exit: a restart of this
+                    # container would forget the attempt counts that stop it from
+                    # restarting the same container over and over.
+                    log(f"ERROR: unexpected {error!r}")
+                stop.wait(POLL_SECONDS)
+
+
+        if __name__ == "__main__":
+            main()
+
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared
@@ -106,6 +607,7 @@ services:
     container_name: qbittorrent
     labels:
       - "com.centurylinklabs.watchtower.depends-on=gluetun"
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -125,7 +627,10 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${QBITTORRENT_PORT:-8080}"]
+      # eth0 is gluetun's own interface. It disappears from a container left
+      # behind on an old gluetun namespace, where the app still answers on
+      # localhost, so a curl alone would keep reporting healthy.
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:${QBITTORRENT_PORT:-8080}"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -135,6 +640,7 @@ services:
     container_name: sabnzbd
     labels:
       - "com.centurylinklabs.watchtower.depends-on=gluetun"
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -153,7 +659,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:8080"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -168,6 +674,8 @@ services:
   prowlarr:
     image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
+    labels:
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -182,7 +690,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${PROWLARR_PORT:-9696}/ping"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:${PROWLARR_PORT:-9696}/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -190,6 +698,8 @@ services:
   radarr:
     image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
+    labels:
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -206,7 +716,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${RADARR_PORT:-7878}/ping"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:${RADARR_PORT:-7878}/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -214,6 +724,8 @@ services:
   sonarr:
     image: lscr.io/linuxserver/sonarr:latest
     container_name: sonarr
+    labels:
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -230,7 +742,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:${SONARR_PORT:-8989}/ping"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:${SONARR_PORT:-8989}/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -238,6 +750,8 @@ services:
   bazarr:
     image: lscr.io/linuxserver/bazarr:latest
     container_name: bazarr
+    labels:
+      - "gluetun-healer.enable=true"
     network_mode: service:gluetun
     environment:
       - PUID=${PUID}
@@ -256,7 +770,7 @@ services:
     healthcheck:
       # The ping endpoint answers without a login; "/" returns 401 once
       # Bazarr authentication is enabled, which would mark it unhealthy.
-      test: ["CMD", "curl", "-f", "http://localhost:6767/api/system/ping"]
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:6767/api/system/ping"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -932,6 +1446,7 @@ services:
 # │  management - Gitea, Watchtower (docker.sock access)                         │
 # │  monitoring - Prometheus, Grafana, cAdvisor, Dozzle                          │
 # │  socket-proxy - Dozzle <-> docker-socket-proxy only; no route out            │
+# │  healer-proxy - gluetun-healer <-> its two Docker proxies only; no route out │
 # ╰──────────────────────────────────────────────────────────────────────────────╯
 
 networks:
@@ -958,6 +1473,9 @@ networks:
   monitoring:
     driver: bridge
   socket-proxy:
+    driver: bridge
+    internal: true
+  healer-proxy:
     driver: bridge
     internal: true
   webhook:
