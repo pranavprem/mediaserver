@@ -156,7 +156,7 @@ update-gluetun:
 	elif [ -n "$(EXTRA_GLUETUN_STACK_DIR)" ]; then \
 		echo "⚠️  EXTRA_GLUETUN_STACK_DIR=$(EXTRA_GLUETUN_STACK_DIR) has no Makefile. Restart its gluetun-attached containers manually."; \
 	else \
-		echo "ℹ️  Containers from other compose projects that share this gluetun now hold a stale network namespace: restart them, or set EXTRA_GLUETUN_STACK_DIR in .env to automate it."; \
+		echo "ℹ️  If gluetun was replaced, containers from other compose projects that share it are tied to the old container and must be recreated: redeploy them, set EXTRA_GLUETUN_STACK_DIR in .env, or set GLUETUN_HEALER_RECREATE=1 to have gluetun-healer do it."; \
 	fi
 	@echo "✅ Gluetun and all dependents updated."
 

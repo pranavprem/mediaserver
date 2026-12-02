@@ -10,6 +10,7 @@ This is Pranav's self-hosted media server stack running on a UGREEN NAS. It uses
 - **Media Servers:** Jellyfin + Plex
 - **Request UI:** Seerr (drives Sonarr/Radarr; Docker service/container name remains `jellyseerr` for compatibility)
 - **Photos:** Immich (Google Photos replacement)
+- **Self-repair:** gluetun-healer restarts containers stranded on an old gluetun network namespace (label `gluetun-healer.enable=true`)
 - **Management:** Portainer is now a separate bootstrap compose stack (HTTP only, port 9443 removed — conflicts with NAS); Watchtower auto-updates every container on the host except gluetun
 - **Monitoring:** Dozzle (:9999), Prometheus (:9090), Grafana (:3333), cAdvisor, node-exporter on `monitoring` network
 - **Git:** GitHub `master` for deployment; Gitea remains a Git service in the stack (:41234)
@@ -28,6 +29,7 @@ recyclarr.yml         # TRaSH quality profiles (synced to NAS via make)
 grafana/
   dashboards/         # mediaserver.json
   provisioning/       # Auto-provisioning for Grafana datasources + dashboards
+tests/gluetun-healer/ # run.sh (end-to-end, needs only Docker) + unit_test.py for the gluetun recovery
 README.md             # Comprehensive setup guide
 CLAUDE.md             # This file
 ```
@@ -61,17 +63,21 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 | `proxy-vault` / `proxy-photos` / `proxy-docs` / `proxy-git` | Cloudflare tunnel → one sensitive backend each | cloudflared + vaultwarden / immich-server / paperless-webserver / gitea |
 | `paperless` | Document stack (isolated DB/Redis) | paperless-webserver, paperless-ai, paperless-ai-2, paperless-postgres, paperless-redis, paperless-gotenberg, paperless-tika |
 | `socket-proxy` | Read-only Docker API for Dozzle (internal, no route out) | docker-socket-proxy, dozzle |
+| `healer-proxy` | Docker API for gluetun-healer (internal, no route out) | healer-read-proxy, healer-write-proxy, gluetun-healer |
 | `immich` | Photo stack (isolated DB/Redis) | immich-server, immich-ml, immich-postgres, immich-redis |
 | `management` | Git + auto-updates | watchtower, gitea |
 | `monitoring` | Observability | prometheus, grafana, cadvisor, node-exporter, dozzle |
 
 ## Key Configuration Notes
 - **Gluetun dependents** (qbittorrent, sabnzbd, prowlarr, radarr, sonarr, bazarr) use `network_mode: service:gluetun` — they share gluetun's network namespace and CANNOT publish their own ports
+- **gluetun-healer** (Python inline in `docker-compose.yaml`, tested by `tests/gluetun-healer/`): polls every 15s and, once gluetun is healthy, restarts labelled containers that started before gluetun did (they are on a dead namespace) and starts labelled ones whose last start failed. It decides by start times, never by healthchecks, gives up after 3 attempts per gluetun start, and reports unhealthy when anything stays unrecovered for 5 minutes (including gluetun being stopped). It reads through `healer-read-proxy` and writes through `healer-write-proxy` (start/stop/restart/kill of any container, nothing else)
+- Docker stores `network_mode: service:gluetun` / `container:gluetun` as gluetun's container ID. A gluetun *restart* is fixed by restarting the dependents; a gluetun *replacement* (any deploy that recreates it) needs them recreated. Compose does that for this stack; for another project's container it takes `GLUETUN_HEALER_RECREATE=1` (stack env, 0 or 1, off by default because it lets the write proxy create containers, which is root on the host) or a redeploy of that project
+- Dependent healthchecks (all but Bazarr's) also `grep eth0 /proc/net/dev`: on a stranded container `curl localhost` still succeeds, `eth0` is gone
 - Watchtower: updates everything on the host except gluetun (labelled `watchtower.enable=false`) and the names in `WATCHTOWER_DISABLE_CONTAINERS` (stack env; for locally built images, kept out of the repo). Rolling restarts DISABLED (was causing restart spam)
 - No extra login layer (no Cloudflare Access / forward-auth) in front of the tunneled apps: each app's own login is the gate, because the phone apps cannot pass one. Prompt updates and the per-backend networks are what compensate
 - Deployment is Portainer-only: stack env lives in Portainer, nothing needs pulling on the NAS. The NAS checkout and `.env` matter only for `make` targets
 - Tunneled backends each get their own `proxy-*` network so a compromised media server cannot reach Vaultwarden or Paperless at all (Immich and Gitea still publish LAN ports, reachable through the host). A new tunneled service needs its own network added to `cloudflared`
-- `docker.sock:ro` does NOT make the Docker API read-only. Dozzle goes through `docker-socket-proxy` (blocks writes, but container env is still readable through it); only Watchtower, cAdvisor and the proxy touch the socket
+- `docker.sock:ro` does NOT make the Docker API read-only. Dozzle goes through `docker-socket-proxy` (blocks writes, but container env is still readable through it); only Watchtower, cAdvisor and the three socket proxies (Dozzle's, and the healer's read and write ones) touch the socket
 - Secrets fail closed: required passwords use `${VAR:?}` so a missing value stops the deploy instead of falling back to a default
 - Portainer: standalone bootstrap stack using `${CONFIG_ROOT}/portainer`; healthcheck disabled (no tools in container), port 9443 removed (conflicts with NAS)
 - Portainer should not be part of the stack it manages. Use `make portainer-up` once, then import `mediaserver` as a Git-backed stack named `mediaserver`.
@@ -100,8 +106,8 @@ Then add a scrape job to `prometheus.yml`.
 ## Important Lessons (Hard-Won)
 - `sudo apt update && apt install` on UGREEN NAS **broke Docker app** — NEVER run apt on the NAS. Reinstall Docker app to fix.
 - Watchtower rolling restarts caused restart spam — disabled
-- Gluetun recreation orphans all `network_mode: service:gluetun` containers — never let Watchtower update it
-- Portainer "Pull and redeploy" force-recreates EVERY container in the stack, gluetun included, even when nothing changed. Portainer's automatic Git update re-pulls EVERY image on each change to `master`. After either, containers from other compose projects that share gluetun must be recreated
+- A gluetun restart strands every container sharing its network (ports refuse connections while Docker shows everything healthy). gluetun-healer repairs that, but Watchtower replacing gluetun would change the container ID the others are tied to — still never let Watchtower update it
+- Portainer "Pull and redeploy" force-recreates EVERY container in the stack, gluetun included, even when nothing changed. Portainer's automatic Git update re-pulls EVERY image on each change to `master`. After either, containers from other compose projects that share gluetun must be recreated (redeploy that project, or `GLUETUN_HEALER_RECREATE=1`)
 - Immich ML needs explicit DNS config (`8.8.8.8`, `1.1.1.1`) to download models from huggingface.co
 - Prometheus config must be world-readable or it silently fails
 

@@ -42,6 +42,7 @@ Clone this repo onto a fresh NAS, follow the steps in order, and end up with the
 | `management` | Git + auto-updates | watchtower, gitea |
 | `monitoring` | Observability stack | prometheus, grafana, cadvisor, node-exporter, dozzle |
 | `socket-proxy` | Read-only Docker API for Dozzle (internal, no route out) | docker-socket-proxy, dozzle |
+| `healer-proxy` | Docker API for gluetun-healer: one read-only proxy, one that only starts/stops/restarts (internal, no route out) | healer-read-proxy, healer-write-proxy, gluetun-healer |
 
 Each sensitive backend has its own tunnel network. The media servers are the most exposed apps in the stack, and on a shared network a compromised one could call Vaultwarden, Immich, Paperless or Gitea directly, skipping every control at the Cloudflare edge. When you add a tunneled service, give it its own network and add that network to `cloudflared`.
 
@@ -55,10 +56,11 @@ Network isolation only covers ports that are **not** published. Anything under `
 - ✅ Required secrets fail closed: a missing password stops the deploy instead of falling back to a default
 - ✅ Watchtower keeps every image current except gluetun, so fixes for internet-facing apps land without waiting for you
 - ✅ Dozzle reads the Docker API through `docker-socket-proxy`, which rejects every write. It can still read container environments, so it is not a secrets boundary
+- ✅ `gluetun-healer` repairs containers stranded by a gluetun restart without holding the Docker socket: it reads through one proxy and can only start, stop, restart or kill through a second. That still covers **every** container on the host, and like Dozzle it can read every container's environment
 - ✅ The Cloudflare tunnel token is passed by environment, so it stays out of process lists and command displays
 - ✅ Services depend on healthy upstream containers
 
-⚠️ Mounting `docker.sock` with `:ro` does **not** make the Docker API read-only — it only protects the socket file. Watchtower and cAdvisor (and Portainer, in its own stack) hold what amounts to root on the host. Keep their ports off untrusted networks.
+⚠️ Mounting `docker.sock` with `:ro` does **not** make the Docker API read-only — it only protects the socket file. Watchtower and cAdvisor (and Portainer, in its own stack) hold what amounts to root on the host, and so does `gluetun-healer` if `GLUETUN_HEALER_RECREATE` is turned on. Keep their ports off untrusted networks.
 
 ⚠️ A Cloudflare Tunnel hostname is public the moment it exists, and each app's own login is the only gate in front of it. Use long unique passwords, turn on two-factor wherever the app has it, and keep `VAULTWARDEN_ADMIN_TOKEN` empty so the `/admin` panel stays off.
 
@@ -67,8 +69,60 @@ Network isolation only covers ports that are **not** published. Anything under `
 Services using `network_mode: "service:gluetun"` share gluetun's network namespace. This means:
 
 - They **cannot publish their own ports** — ports must be exposed via gluetun's `ports:` section
-- If gluetun is recreated, all dependent containers get orphaned with a stale network namespace
-- **Watchtower cannot safely update gluetun** — it is the one container labelled out. See [Watchtower](#watchtower) for how it gets updated
+- Every time gluetun restarts it gets a new network namespace. Containers sharing the old one are stranded: Docker still shows them running, but every published port refuses connections. `gluetun-healer` puts them back (next section)
+- **Watchtower still cannot update gluetun** — it is the one container labelled out. See [Watchtower](#watchtower) for how it gets updated
+
+### Automatic recovery after a gluetun restart (`gluetun-healer`)
+
+`gluetun-healer` checks every 15 seconds and acts on containers that carry the label `gluetun-healer.enable=true`:
+
+- A running container that **started before gluetun's current start** is on an earlier namespace, so it is restarted.
+- A container that is **exited because its last start failed** (Docker does not retry a start that failed while gluetun was down) is started. A container you stopped yourself has no start error and stays stopped.
+
+Nothing is touched until gluetun is running **and healthy**. Only label containers that share *this* gluetun; a labelled container that shares some other container's network is ignored.
+
+| Situation | What happens |
+|-----------|--------------|
+| gluetun restarts or crashes | Every labelled container is restarted once gluetun is healthy |
+| The NAS reboots or the Docker daemon restarts | Docker starts everything at once, and a container whose turn comes before gluetun is up fails to start and is not retried. The healer starts those once gluetun is healthy |
+| A deploy replaces gluetun (new image, changed settings, Portainer's **Pull and redeploy**) | Compose recreates this stack's six containers itself. A labelled container from *another* compose project has to be recreated too: see `GLUETUN_HEALER_RECREATE` below |
+| gluetun never becomes healthy, or is stopped or missing | Nothing is restarted. The stranded containers report `unhealthy`, and after 5 minutes so does `gluetun-healer`; its log says what it is waiting for. It clears by itself when gluetun turns healthy |
+
+**How long it takes.** At most one check interval (15 s) after gluetun reports healthy, plus the restart itself (Docker allows a container 10 s to stop). The containers are restarted in parallel. In the test suite, which uses a 3 s interval, everything was back 10 to 17 s after gluetun started.
+
+**How restarts are bounded.** A container that was restarted is newer than gluetun and is not selected again, so each container is restarted once per gluetun start. If restarting does not help, a container gets at most 3 attempts per gluetun start, then the healer stops, says so in its log and reports unhealthy. A gluetun that keeps crashing *after* turning healthy still takes its dependents through one restart per crash; one that never turns healthy takes them through none. Selection never looks at a container's own healthcheck, so an app that is unhealthy for some other reason is not restarted.
+
+Nothing sends a notification when a container reports unhealthy; it shows in Portainer and `docker ps`.
+
+**Healthchecks.** qBittorrent, SABnzbd, Prowlarr, Radarr and Sonarr also check that gluetun's `eth0` interface is present. On a stranded container the app still answers on `localhost`, which is why they used to report healthy while unreachable.
+
+**A container from another compose project** that joins with `network_mode: "container:gluetun"` opts in with the label. The healthcheck line is optional and only makes its status honest:
+
+```yaml
+services:
+  app:
+    network_mode: "container:gluetun"
+    labels:
+      - "gluetun-healer.enable=true"
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -f http://localhost:<port>/"]
+```
+
+**`GLUETUN_HEALER_RECREATE` (off by default).** Docker ties a container to the gluetun *container* that existed when it was created, not to the name. A restart of gluetun keeps that container, so restarting the dependent is enough. A deploy that **replaces** gluetun does not: the dependent can no longer start at all and has to be recreated. Compose does that for this stack's own services, but nothing does it for a container in another project. With `GLUETUN_HEALER_RECREATE=1` in the stack environment the healer recreates such a container with the same settings, mounts and volumes.
+
+The price: its write proxy then passes every container call, including create, and whoever can create containers is root on the host. Only `gluetun-healer` can reach that proxy, but with the switch on the healer's own limits (unprivileged user, read-only filesystem, no route out) no longer contain it, because it could create a container without them. You are then trusting the `python:3.13-alpine` and socket-proxy images, which Watchtower updates nightly, and the script in `docker-compose.yaml`, to the same degree as Watchtower itself. Use 0 or 1 only; the proxy reads any other number as 1.
+
+What it does and does not do when on:
+
+- It only recreates labelled containers from *another* compose project, and only when the gluetun container they are tied to no longer exists. This stack's own services are left to their deploy.
+- The new container is created from the old one's settings as Docker reports them. If the image tag has been moved to a different image in the meantime it refuses, puts the original back and reports unhealthy: redeploy that project.
+- Do not redeploy the other project by hand at the same moment, and do not combine the switch with `EXTRA_GLUETUN_STACK_DIR`: both would recreate the same containers within seconds of each other.
+
+Left at 0, the healer never restarts such a container (that would leave it exited). It logs `BLOCKED`, reports unhealthy, and redeploying the other project fixes it, as before.
+
+**Docker access.** The healer never mounts the socket. It sits alone with two proxies on an internal network: `healer-read-proxy` answers read-only container queries (which include every container's environment, so the healer can read every secret in the stack), and `healer-write-proxy` by default passes only start, stop, restart and kill, for any container on the host. It cannot create, exec into or remove a container, or touch images, volumes or networks. "No route out" relies on Docker's internal networks; Docker engines older than 23.0.11 / 25.0.4 / 26.0 could still leak DNS queries from them (CVE-2024-29018), so check the engine version in Portainer.
+
+**Tests.** `tests/gluetun-healer/run.sh` brings up the real compose file inside a throwaway Docker-in-Docker container and replays each situation above, including a reboot. It needs only Docker.
 
 ---
 
@@ -82,6 +136,7 @@ Services using `network_mode: "service:gluetun"` share gluetun's network namespa
 - `prometheus.yml` — Prometheus scrape config
 - `recyclarr.yml` — Recyclarr quality profiles (API key placeholders on public repo)
 - `grafana/` — provisioning configs and dashboard JSONs
+- `tests/gluetun-healer/` — end-to-end and unit tests for the gluetun recovery (`run.sh` needs only Docker)
 - `Makefile` — operational targets (see below)
 - `README.md`
 
@@ -525,7 +580,7 @@ Any other container can opt out by carrying the same `enable=false` label in its
 - Portainer's automatic Git update re-pulls **every** image each time `master` changes, gluetun included, whatever the stack's own re-pull setting says. Compose then recreates gluetun and the services in this stack that share its network.
 - A manual **Pull and redeploy** in Portainer recreates every container in the stack, changed or not, and updates the images too if **Re-pull image** is on.
 
-After either one, containers from *other* compose projects that join gluetun with `network_mode: container:gluetun` are left on the old network namespace and have no connectivity until they are recreated. Redeploy that project too.
+After either one, containers from *other* compose projects that join gluetun with `network_mode: container:gluetun` are tied to a gluetun container that no longer exists and have no connectivity until they are recreated. Redeploy that project too, or set `GLUETUN_HEALER_RECREATE=1` to have [gluetun-healer](#automatic-recovery-after-a-gluetun-restart-gluetun-healer) do it.
 
 Watchtower pins `DOCKER_API_VERSION=1.40` so the stale upstream Docker client can still talk to modern Docker daemons. Without it, Watchtower may crash-loop with `client version 1.25 is too old`.
 
