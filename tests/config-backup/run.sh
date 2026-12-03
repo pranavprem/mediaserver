@@ -1554,8 +1554,12 @@ case_backup_inside_source() {
 }
 
 folder_listing() { # folder_listing <volume>: every entry with its owner, mode, size and time
+  # The single quotes are deliberate: $1 is expanded by the sh inside the helper.
+  # shellcheck disable=SC2016
   hx sh -c 'cd "$1" && find . -printf "%p %u:%g %m %s %T@\n" | LC_ALL=C sort' sh "/v/$1"
 }
+
+failed_runs_at_least() { [ "$(log_count ' FAILED: ')" -ge "$1" ]; }
 
 case_backup_folder_not_its_own() {
   section "27. A backup folder that holds anything else is refused, and nothing is written to it"
@@ -1571,8 +1575,8 @@ case_backup_folder_not_its_own() {
   check_log "the log names the unexpected entries and says to use a new, empty folder" \
     "FAILED: the backup folder holds entries this service did not make (notes.txt, photos), so nothing was written to it. CONFIG_BACKUP_ROOT must be a new, empty folder"
   check "unhealthy" wait_until 15 is_health unhealthy
-  sleep 7
-  expect_equal "after the hourly retry (5 s here) still nothing written, moved, deleted or re-owned there" "$(folder_listing edge-bak)" "$before"
+  check "the hourly retry (5 s here) is refused too" wait_until 30 failed_runs_at_least 2
+  expect_equal "after the retry still nothing written, moved, deleted or re-owned there" "$(folder_listing edge-bak)" "$before"
 
   section "28. Once the backup folder is the service's own, it becomes root's, mode 0700"
   hx rm -rf /v/edge-bak/photos /v/edge-bak/notes.txt
@@ -1580,6 +1584,27 @@ case_backup_folder_not_its_own() {
   expect_equal "owner, group and mode of the backup folder" "$(hx stat -c '%u:%g %a' /v/edge-bak)" "0:0 700"
   check_output "the snapshot matches the source" in_helper h_same_tree /v/edge-src "/v/edge-bak/snapshots/$run_snapshot"
   check "healthy again" wait_until 15 is_health healthy
+}
+
+case_config_folder_is_a_snapshot() {
+  section "29. CONFIG_ROOT pointed at a snapshot (a quick restore) is refused, and nothing in it changes"
+  local snapshot before mountpoint
+  snapshot="$(snapshot_names edge-bak | tail -n 1)"
+  stop_service
+  # A volume that is that snapshot's folder inside the backup volume, as a bind
+  # mount of a path under CONFIG_BACKUP_ROOT would be.
+  mountpoint="$(docker volume inspect --format '{{.Mountpoint}}' "$(volume_name edge-bak)")"
+  docker volume create --label "$LABEL=1" --driver local --opt type=none --opt o=bind \
+    --opt device="$mountpoint/snapshots/$snapshot" "$(volume_name snapshot-src)" >/dev/null
+  before="$(folder_listing edge-bak)"
+  start_service snapshot-src edge-bak TZ=UTC CONFIG_BACKUP_TIME=00:00 CONFIG_BACKUP_ROOT=/srv/test/edge
+  check "unhealthy from the first health check" wait_until 15 is_health unhealthy
+  check_log "the log says the config folder is that snapshot, and to copy it out with cp -a instead" \
+    "UNHEALTHY: the config folder (CONFIG_ROOT) is snapshot $snapshot in the backup folder, so nothing was written. A snapshot must be copied out with cp -a"
+  sleep 5
+  expect_equal "nothing in the backup folder changed, the snapshot used as the config folder included" \
+    "$(folder_listing edge-bak)" "$before"
+  stop_service
 }
 
 # ─── Setup and cleanup ───────────────────────────────────────────────────────
@@ -1697,6 +1722,7 @@ main() {
   case_many_links
   case_backup_inside_source
   case_backup_folder_not_its_own
+  case_config_folder_is_a_snapshot
   print_result
   if [ "$failures" -gt 0 ]; then exit 1; fi
 }
