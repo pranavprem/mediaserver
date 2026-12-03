@@ -689,6 +689,12 @@ services:
         STATE_FILE = b"state.json"
         # Inside each snapshot, beside the top-level folders it describes.
         SUMMARY_FILE = b".config-backup.json"
+        # Everything this service ever puts at the top of the backup folder. Anything
+        # else means the folder is not dedicated to it, and nothing is written there.
+        OWN_ENTRIES = frozenset({SNAPSHOTS, PARTIAL, TRASH, STATE_FILE, STATE_FILE + b".tmp"})
+        # How many unexpected entries a log line names, and how much of each name.
+        SHOWN_ENTRIES = 3
+        SHOWN_NAME_BYTES = 40
         # Every copy is written under a random name and renamed into place, so no
         # name in a snapshot tree is ever opened for writing.
         TEMPORARY_PREFIX = b".config-backup-"
@@ -758,6 +764,10 @@ services:
 
         class RunFailed(Exception):
             """A run could not produce a complete snapshot. The message says why and what to do."""
+
+
+        class ForeignFolder(RunFailed):
+            """The backup folder holds entries this service did not make; nothing may be written there."""
 
 
         class Stopped(BaseException):
@@ -2039,6 +2049,34 @@ services:
             return progress
 
 
+        def first_names(names: list[bytes]) -> str:
+            shortened = [
+                shown((name[:SHOWN_NAME_BYTES],)) + ("..." if len(name) > SHOWN_NAME_BYTES else "")
+                for name in names[:SHOWN_ENTRIES]
+            ]
+            more = f" and {len(names) - SHOWN_ENTRIES} more" if len(names) > SHOWN_ENTRIES else ""
+            return ", ".join(shortened) + more
+
+
+        def check_dedicated(backup_fd: int) -> None:
+            """Refuses a backup folder that holds anything this service did not make.
+
+            Runs before anything is written there, state.json included: a folder that is
+            also the config folder, a parent of it or some other app's data must not get
+            root-only permissions, deletions or files of ours.
+            """
+            try:
+                foreign = sorted(set(listing(backup_fd)) - OWN_ENTRIES)
+            except OSError as error:
+                raise failure("reading the backup folder", error) from error
+            if foreign:
+                raise ForeignFolder(
+                    f"the backup folder holds entries this service did not make ({first_names(foreign)}), so "
+                    "nothing was written to it. CONFIG_BACKUP_ROOT must be a new, empty folder used only for "
+                    "config snapshots: point it at one and redeploy"
+                )
+
+
         def check_source(source_fd: int, backup_fd: int) -> None:
             try:
                 empty = not os.listdir(source_fd)
@@ -2062,7 +2100,9 @@ services:
         def prepare_backup(backup_fd: int, progress: Callable[[], None]) -> list[str]:
             """Makes the backup folder private, removes leftovers, and returns the published snapshots."""
             try:
-                # Snapshots keep other users' files and set-id bits: only root may look inside.
+                # Snapshots keep other users' files and set-id bits: only root may look
+                # inside. The service runs as 0:0, so the folder becomes root's.
+                os.chown(backup_fd, os.geteuid(), os.getegid())
                 os.chmod(backup_fd, 0o700)
                 discard_leftovers(backup_fd, progress)
                 return list_snapshots(backup_fd)
@@ -2171,6 +2211,7 @@ services:
         def take_snapshot(
             settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
         ) -> None:
+            check_dedicated(backup_fd)
             check_source(source_fd, backup_fd)
             names = prepare_backup(backup_fd, progress)
             # Left behind if this process dies mid-run, so the next start can count
@@ -2274,6 +2315,12 @@ services:
             """
             keeper = StateKeeper(backup_fd, state)
             try:
+                check_dedicated(backup_fd)
+            except RunFailed as error:
+                # Nothing is written to a folder that is not ours; the first run says so.
+                log(f"STATE: the unfinished run is left alone for now: {error}")
+                return state, False
+            try:
                 name = published_by(state, backup_fd)
                 if name is not None:
                     log(
@@ -2308,6 +2355,9 @@ services:
             except Stopped:
                 end_stopped_run(keeper, backup_fd)
                 raise
+            except ForeignFolder as refused:
+                # Kept in memory only: not even state.json goes into a folder that is not ours.
+                return record_failure(settings, keeper, str(refused), save=False)
             except RunFailed as failed:
                 reason = str(failed)
             except Exception as error:  # noqa: BLE001 - a bug, see below

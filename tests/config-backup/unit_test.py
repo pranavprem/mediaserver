@@ -1375,9 +1375,9 @@ class RunOnce(RunCase):
         self.deadline = self.script.Deadline()
         self.state = self.script.State()
 
-    def run_once(self, healthy=True):
+    def run_once(self, healthy=True, backup=None):
         source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
-        backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        backup_fd = os.open(backup or self.backup, os.O_RDONLY | os.O_DIRECTORY)
         try:
             self.state = self.script.run_once(self.settings, self.state, source_fd, backup_fd, self.deadline, healthy)
         finally:
@@ -1402,6 +1402,65 @@ class RunOnce(RunCase):
         self.assertFalse(os.path.lexists(self.partial()))
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
         self.assertEqual(self.snapshots(), [self.name()])
+
+    def everything_under(self, root):
+        return {path: entry for path, entry in manifest(root).items()}
+
+    def assert_refused_and_untouched(self, backup):
+        before = self.everything_under(backup)
+        self.run_once(backup=backup)
+        self.assertIn("did not make", self.state.last_failure)
+        self.assertIn("new, empty folder", self.state.last_failure)
+        self.assertEqual(self.everything_under(backup), before, "nothing may be written to a folder that is not ours")
+        self.assertEqual(self.lines("STARTED"), [])
+        return self.lines("FAILED")[0]
+
+    def test_a_backup_folder_holding_anything_else_is_refused_and_left_untouched(self):
+        self.rich_tree()
+        self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        os.mkdir(os.path.join(self.backup, b"photos"))
+        self.write_at(os.path.join(self.backup, b"x" * 120), b"long name")
+        os.mkdir(os.path.join(self.backup, b"zz-fourth"))
+        os.chmod(self.backup, 0o755)
+        line = self.assert_refused_and_untouched(self.backup)
+        self.assertIn("notes.txt", line)
+        self.assertIn("photos", line)
+        self.assertIn("and 1 more", line)
+        self.assertNotIn("x" * 60, line, "long names are shortened")
+        self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o755)
+        # An hour later, still refused, still nothing written.
+        self.clock.advance(3600)
+        self.assert_refused_and_untouched(self.backup)
+
+    def test_the_config_folder_itself_as_backup_folder_gets_nothing_written_into_it(self):
+        self.rich_tree()
+        self.assert_refused_and_untouched(self.source)
+
+    def test_a_parent_of_the_config_folder_as_backup_folder_gets_nothing_written_into_it(self):
+        self.rich_tree()
+        self.assert_refused_and_untouched(os.path.dirname(self.source))
+
+    def test_the_folder_may_hold_what_this_service_leaves_there(self):
+        self.rich_tree()
+        os.makedirs(os.path.join(self.backup, b"snapshots"))
+        os.makedirs(self.partial(b"half"))
+        os.makedirs(os.path.join(self.backup, b".trash", b"old"))
+        self.write_at(os.path.join(self.backup, b"state.json.tmp"), b"half written")
+        self.at_backup(self.script.save_state, self.script.State())
+        self.run_once()
+        self.assertEqual(self.state.last_failure, "")
+        self.assertEqual(self.snapshots(), [self.name()])
+
+    def test_the_folder_becomes_private_to_the_service(self):
+        self.rich_tree()
+        os.chmod(self.backup, 0o755)
+        if IS_ROOT:
+            os.chown(self.backup, OTHER_UID, OTHER_GID)
+        self.run_once()
+        info = os.stat(self.backup)
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+        # The service runs as 0:0, so that is root in production.
+        self.assertEqual((info.st_uid, info.st_gid), (os.geteuid(), os.getegid()))
 
     def test_failure_is_recorded_then_cleared_by_the_next_success(self):
         self.run_once()  # the source is still empty
@@ -1786,6 +1845,14 @@ class Loop(RunCase):
         self.assertEqual((saved.run_started, saved.last_failure), (0, ""))
         self.poll()
         self.assertGreater(self.deadline_value(), self.clock(), "healthy")
+
+    def test_an_unfinished_run_in_a_folder_that_is_not_ours_writes_nothing_at_start(self):
+        self.at_backup(self.script.save_state, self.script.State(run_started=self.clock() - 60))
+        self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        before = manifest(self.backup)
+        self.restart()
+        self.assertEqual(manifest(self.backup), before)
+        self.assertEqual(self.lines("INTERRUPTED"), [])
 
     def test_a_kill_while_pruning_is_not_a_failed_run(self):
         self.settings = self.script.parse_settings(
