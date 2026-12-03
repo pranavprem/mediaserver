@@ -1268,6 +1268,22 @@ class RemoveTree(SnapshotCase):
         self.at_backup(self.script.discard_leftovers, self.live(), self.progress)
         self.assertGreaterEqual(self.progress_calls, 2)
 
+    def test_progress_is_reported_while_a_tree_is_scanned_before_it_moves(self):
+        folders = sum(
+            1 for path, entry in manifest(self.snapshot("2026-12-01_053000")).items() if entry[0] == stat.S_IFDIR
+        )
+        calls_at_move = []
+
+        def rename(*args, **kwargs):
+            calls_at_move.append(self.progress_calls)
+            return os.rename(*args, **kwargs)
+
+        self.hook(rename=rename)
+        self.progress_calls = 0  # setUp's builds counted too
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.live(), self.progress)
+        # The scan for the live config folder reports each folder it enters, before anything moves.
+        self.assertGreaterEqual(calls_at_move[0], folders - 1)
+
     def test_leftovers_of_an_interrupted_run_are_removed(self):
         os.makedirs(self.partial(b"half/copied"))
         self.at_backup(self.script.discard_leftovers, self.live(), self.progress)
