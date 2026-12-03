@@ -1460,18 +1460,21 @@ case_disk_full() {
   section "22. The backup filesystem runs out of space for real (ENOSPC: no inodes left)"
   local before
   before="$(snapshot_names full-bak)"
-  in_helper h_fill_inodes /v/full-bak 15
+  # The filler goes under snapshots/, where the service ignores names that are not
+  # snapshot names. At the top of the backup folder it would make the folder count
+  # as not the service's own, and the run would be refused before the disk ran out.
+  in_helper h_fill_inodes /v/full-bak/snapshots 15
   in_helper h_add_files /v/full-src/b/many 40
   start_small_disk 2
   await_run_end full-bak failed
   check_log "the run fails with ENOSPC and says the disk is full" "No space left on device (ENOSPC). The disk is full"
   info "$(first_log_line 'FAILED:')"
-  expect_equal "no partial snapshot is listed" "$(snapshot_names full-bak)" "$before"
+  expect_equal "no partial snapshot is listed" "$(minus "$(snapshot_names full-bak)" filler)" "$before"
   refute ".partial is gone" has_partial full-bak
   check_output "earlier snapshots are byte for byte unchanged" in_helper h_ledger_check /v/full-bak "$LEDGER/full" content
   check "unhealthy" wait_until 15 is_health unhealthy
   check_log "... with the reason in an UNHEALTHY line" "UNHEALTHY: the last run failed and none has succeeded since: "
-  hx rm -rf /v/full-bak/filler
+  hx rm -rf /v/full-bak/snapshots/filler
   await_run_end full-bak published
   check_output "once space is freed, the retry publishes a snapshot that matches the source" \
     in_helper h_same_tree /v/full-src "/v/full-bak/snapshots/$run_snapshot"
@@ -1539,12 +1542,44 @@ case_backup_inside_source() {
   stop_service
   in_helper h_empty_tree /v/edge-src
   in_helper h_small_fixture /v/edge-src
+  local before
+  before="$(folder_listing edge-src)"
   start_service edge-src edge-src TZ=UTC CONFIG_BACKUP_TIME=00:00 CONFIG_BACKUP_ROOT=/srv/test/config
   await_run_end edge-src any 60
   check "unhealthy" wait_until 15 is_health unhealthy
   check_log "the log says the backup folder is on the same filesystem as the config folder, and what to do" \
     "UNHEALTHY: the backup folder is on the same filesystem as the config folder"
   info "what the run did: $(first_log_line ' PUBLISHED: ')$(first_log_line ' FAILED: ')"
+  expect_equal "nothing was written into the config folder, and no owner or mode changed" "$(folder_listing edge-src)" "$before"
+}
+
+folder_listing() { # folder_listing <volume>: every entry with its owner, mode, size and time
+  hx sh -c 'cd "$1" && find . -printf "%p %u:%g %m %s %T@\n" | LC_ALL=C sort' sh "/v/$1"
+}
+
+case_backup_folder_not_its_own() {
+  section "27. A backup folder that holds anything else is refused, and nothing is written to it"
+  local before
+  stop_service
+  in_helper h_empty_tree /v/edge-src
+  in_helper h_empty_tree /v/edge-bak
+  in_helper h_small_fixture /v/edge-src
+  hx sh -c 'mkdir /v/edge-bak/photos && echo mine > /v/edge-bak/notes.txt && chown -R 1234:1234 /v/edge-bak && chmod 755 /v/edge-bak'
+  before="$(folder_listing edge-bak)"
+  start_service edge-src edge-bak TZ=UTC CONFIG_BACKUP_TIME=00:00 CONFIG_BACKUP_ROOT=/srv/test/edge
+  await_run_end edge-bak failed
+  check_log "the log names the unexpected entries and says to use a new, empty folder" \
+    "FAILED: the backup folder holds entries this service did not make (notes.txt, photos), so nothing was written to it. CONFIG_BACKUP_ROOT must be a new, empty folder"
+  check "unhealthy" wait_until 15 is_health unhealthy
+  sleep 7
+  expect_equal "after the hourly retry (5 s here) still nothing written, moved, deleted or re-owned there" "$(folder_listing edge-bak)" "$before"
+
+  section "28. Once the backup folder is the service's own, it becomes root's, mode 0700"
+  hx rm -rf /v/edge-bak/photos /v/edge-bak/notes.txt
+  await_run_end edge-bak published
+  expect_equal "owner, group and mode of the backup folder" "$(hx stat -c '%u:%g %a' /v/edge-bak)" "0:0 700"
+  check_output "the snapshot matches the source" in_helper h_same_tree /v/edge-src "/v/edge-bak/snapshots/$run_snapshot"
+  check "healthy again" wait_until 15 is_health healthy
 }
 
 # ─── Setup and cleanup ───────────────────────────────────────────────────────
@@ -1661,6 +1696,7 @@ main() {
   case_summary_name
   case_many_links
   case_backup_inside_source
+  case_backup_folder_not_its_own
   print_result
   if [ "$failures" -gt 0 ]; then exit 1; fi
 }
