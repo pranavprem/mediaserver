@@ -23,6 +23,7 @@ throwaway container with the service's own flags:
 import calendar
 import dataclasses
 import errno
+import hashlib
 import json
 import os
 import pathlib
@@ -568,12 +569,26 @@ class SnapshotCase(unittest.TestCase):
         return self.at_backup(self.script.list_snapshots)
 
     def tree_identity(self, root):
-        """Inode, mode and modification time of everything under root: what must never change."""
+        """Inode, mode, owner, group, time, size and content of everything under root:
+        what must never change once a snapshot is published."""
         identity = {}
         for folder, folders, files in os.walk(root):
             for name in [b"."] + folders + files:
-                info = os.lstat(os.path.join(folder, name))
-                identity[os.path.join(folder, name)] = (info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size)
+                path = os.path.join(folder, name)
+                info = os.lstat(path)
+                digest = None
+                if stat.S_ISREG(info.st_mode):
+                    with open(path, "rb") as content:
+                        digest = hashlib.sha256(content.read()).hexdigest()
+                identity[path] = (
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_uid,
+                    info.st_gid,
+                    info.st_mtime_ns,
+                    info.st_size,
+                    digest,
+                )
         return identity
 
 
@@ -797,6 +812,34 @@ class BuildSnapshot(SnapshotCase):
         bottom = self.write(b"deep/" + b"d/" * levels + b"bottom.txt", b"bottom")
         self.age()
         return bottom
+
+    def test_a_file_changed_just_before_the_read_is_read_again(self):
+        # The change-time half of the racy rule, on the real clock: the file's
+        # modification time is years old, but it was just written (as when a tool puts
+        # the old time back), so its first copy does not count and it is read again.
+        self.script.time = time
+        self.settings = self.script.parse_settings(enabled_environment(MIN_FREE_MB="1", RACY_SECONDS="1"))
+        self.write(b"app/touched.db", b"just written")
+        self.age()
+        reads = []
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            if path == b"touched.db" and not flags & (os.O_DIRECTORY | os.O_WRONLY):
+                reads.append(time.time())
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            summary = self.script.build_snapshot(self.settings, source_fd, backup_fd, None, self.progress, time.time)
+        finally:
+            os.close(source_fd)
+            os.close(backup_fd)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(summary.unsettled, [])
+        with open(self.partial(b"app/touched.db"), "rb") as copy:
+            self.assertEqual(copy.read(), b"just written")
 
     def test_a_folder_nested_400_levels_deep_is_copied(self):
         # Any app can make such a chain; it must not stop every other app's backup.
@@ -1664,7 +1707,7 @@ class RunOnce(RunCase):
         self.assertEqual(len(self.lines("HELD")), 1)
         self.clock.advance(86400)
         self.run_once()
-        # 2026-12-04 went (only one daily and one weekly are kept); the held one stays.
+        # The second night's snapshot went (only one daily and one weekly are kept); the held one stays.
         self.assertEqual(self.snapshots(), [first, self.name(2)])
         self.clock.advance(3 * 86400)
         self.run_once()
@@ -1676,16 +1719,35 @@ class RunOnce(RunCase):
         for number in range(8):
             self.write(b"app/file-%d" % number)
         self.clock.advance(4 * 86400)
-        prunes = []
+        self.phase = None
+        phases = []
+        run_progress = self.script.run_progress
+
+        def counted_run_progress(*args):
+            progress = run_progress(*args)
+
+            def counted():
+                phases.append(self.phase)
+                progress()
+
+            return counted
+
         remove_tree = self.script.remove_tree
 
-        def remove_tree_watched(backup_fd, relative, progress):
-            prunes.append(progress)
-            return remove_tree(backup_fd, relative, progress)
+        def pruning(*args):
+            self.phase = "pruning"
+            try:
+                return remove_tree(*args)
+            finally:
+                self.phase = None
 
-        self.script.remove_tree = remove_tree_watched
+        self.script.run_progress = counted_run_progress
+        self.script.remove_tree = pruning
+        pruned_entries = len(manifest(self.snapshot(self.name())))
         self.run_once()
-        self.assertEqual(len(prunes), 1)
+        self.assertEqual(self.snapshots(), [self.name(5)])
+        # The run's own callback, once per entry deleted, so a long prune is not a stall.
+        self.assertGreaterEqual(phases.count("pruning"), pruned_entries - 1)
 
     def test_the_held_line_says_what_shrank_and_since_when(self):
         self.first_night_then_shrink()
