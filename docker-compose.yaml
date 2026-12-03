@@ -677,6 +677,7 @@ services:
         import sys
         import time
         from collections.abc import Callable, Mapping
+        from typing import NamedTuple
 
         SOURCE = "/source"
         BACKUP = "/backup"
@@ -795,11 +796,38 @@ services:
                 return self.root != ""
 
 
+        class Recorded(NamedTuple):
+            """The parts of a stat result the script uses, under the same names.
+
+            One is kept per entry for the whole run; at about 520 bytes per entry
+            against 860 for os.stat_result, the same mem_limit holds a far larger tree.
+            """
+
+            st_mode: int
+            st_ino: int
+            st_dev: int
+            st_nlink: int
+            st_uid: int
+            st_gid: int
+            st_size: int
+            st_atime_ns: int
+            st_mtime_ns: int
+            st_ctime_ns: int
+
+            @classmethod
+            def of(cls, info: os.stat_result) -> "Recorded":
+                return cls(*(getattr(info, field) for field in cls._fields))
+
+
+        # What the helpers below compare: a fresh stat result or a recorded one.
+        StatLike = os.stat_result | Recorded
+
+
         @dataclasses.dataclass(frozen=True, slots=True)
         class Entry:
             """One name in the snapshot being built, and the source state its copy reflects."""
 
-            source: os.stat_result
+            source: Recorded
             # Bytes written; differs from source.st_size if the file grew while it was read.
             size: int = 0
             # False when the source changed while it was read: the next settle walk redoes it.
@@ -997,24 +1025,24 @@ services:
             return name
 
 
-        def is_folder(info: os.stat_result) -> bool:
+        def is_folder(info: StatLike) -> bool:
             return stat.S_ISDIR(info.st_mode)
 
 
-        def is_copied(info: os.stat_result) -> bool:
+        def is_copied(info: StatLike) -> bool:
             """Folders, files and symlinks are copied; fifos, sockets and devices are skipped."""
             return stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
 
 
-        def same_kind(first: os.stat_result, second: os.stat_result) -> bool:
+        def same_kind(first: StatLike, second: StatLike) -> bool:
             return stat.S_IFMT(first.st_mode) == stat.S_IFMT(second.st_mode)
 
 
-        def same_inode(first: os.stat_result, second: os.stat_result) -> bool:
+        def same_inode(first: StatLike, second: StatLike) -> bool:
             return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
 
 
-        def unchanged(recorded: os.stat_result, current: os.stat_result) -> bool:
+        def unchanged(recorded: StatLike, current: StatLike) -> bool:
             return all(getattr(recorded, field) == getattr(current, field) for field in STATE_FIELDS)
 
 
@@ -1199,7 +1227,7 @@ services:
                 self.backup = backup
                 self.progress = progress
                 self.now = now
-                self.root = Entry(os.fstat(source_fd), children={})
+                self.root = Entry(Recorded.of(os.fstat(source_fd)), children={})
                 # Source files with several names, by (st_dev, st_ino): the path and
                 # entry of this tree's copy, so the other names link to it.
                 self.copies: dict[tuple[int, int], tuple[tuple[bytes, ...], Entry]] = {}
@@ -1219,7 +1247,7 @@ services:
                     elif not self.settle(name):
                         self.unsettled.append(os.fsdecode(name))
                 # The root's own times change as top-level entries come and go.
-                self.root = dataclasses.replace(self.root, source=os.fstat(self.source_fd))
+                self.root = dataclasses.replace(self.root, source=Recorded.of(os.fstat(self.source_fd)))
                 return self.root
 
             def settle(self, name: bytes) -> bool:
@@ -1283,7 +1311,7 @@ services:
                     return redone
                 if not is_copied(current):
                     # Never copied, so a busy fifo or socket cannot keep a folder unsettled.
-                    folder.children[name] = Entry(current)
+                    folder.children[name] = Entry(Recorded.of(current))
                     return redone
                 if is_folder(current):
                     return redone + self.reconcile_folder(
@@ -1322,8 +1350,8 @@ services:
                     redone = int(recorded is None or not unchanged(recorded.source, current))
                     if recorded is None:
                         os.mkdir(name, 0o700, dir_fd=target_fd)
-                        recorded = Entry(current, children={})
-                    entry = dataclasses.replace(recorded, source=current)
+                        recorded = Entry(Recorded.of(current), children={})
+                    entry = dataclasses.replace(recorded, source=Recorded.of(current))
                     folder.children[name] = entry
                     target_child = os.open(name, FOLDER_FLAGS, dir_fd=target_fd)
                     previous_child = None if previous_fd is None else open_folder(name, previous_fd)
@@ -1375,7 +1403,7 @@ services:
                 os.utime(temporary, ns=times, dir_fd=target_fd, follow_symlinks=False)
                 os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
                 clean = after is not None and unchanged(current, after)
-                folder.children[name] = Entry(current, clean=clean, target=link_target)
+                folder.children[name] = Entry(Recorded.of(current), clean=clean, target=link_target)
 
             def copy_file(
                 self,
@@ -1433,7 +1461,8 @@ services:
                 after = lstat_at(name, source_fd)
                 os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
                 clean = after is not None and is_clean(current, after, decided, self.settings.racy_seconds)
-                self.record(folder, name, Entry(current, size=current.st_size, clean=clean, linked=True), path)
+                entry = Entry(Recorded.of(current), size=current.st_size, clean=clean, linked=True)
+                self.record(folder, name, entry, path)
                 return True
 
             def copy_contents(
@@ -1464,7 +1493,7 @@ services:
                     os.close(reader)
                 os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
                 clean = is_clean(before, after, read_started, self.settings.racy_seconds)
-                self.record(folder, name, Entry(before, size=size, clean=clean), path)
+                self.record(folder, name, Entry(Recorded.of(before), size=size, clean=clean), path)
 
             def copy_bytes(self, reader: int, writer: int) -> int:
                 copied = 0
