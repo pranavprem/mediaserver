@@ -29,6 +29,7 @@ import os
 import pathlib
 import re
 import resource
+import shutil
 import signal
 import stat
 import tempfile
@@ -554,6 +555,10 @@ class SnapshotCase(unittest.TestCase):
     def inode(self, path):
         return os.lstat(path).st_ino
 
+    def live(self):
+        """The identity of the live config folder, which no delete may reach."""
+        return os.stat(self.source)
+
     def at_backup(self, function, *args):
         """Calls one of the script's functions with a handle on the backup folder."""
         backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
@@ -1011,11 +1016,11 @@ class BackupInsideSource(SnapshotCase):
         self.assertIn("CONFIG_BACKUP_ROOT", left_out[0])
         self.assertEqual(summary.unsettled, [])
 
-    def test_the_backup_folder_being_the_config_folder_itself_fails_the_run(self):
+    def test_the_backup_folder_being_the_config_folder_itself_is_refused(self):
         source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with self.assertRaises(self.script.RunFailed) as raised:
-                self.script.check_source(source_fd, source_fd)
+            with self.assertRaises(self.script.ForeignFolder) as raised:
+                self.script.check_dedicated(source_fd, source_fd)
         finally:
             os.close(source_fd)
         self.assertIn("CONFIG_BACKUP_ROOT is the config folder itself", str(raised.exception))
@@ -1181,7 +1186,7 @@ class RemoveTree(SnapshotCase):
 
     def test_removing_a_snapshot_leaves_the_files_it_shares_with_another(self):
         newer = manifest(self.snapshot("2026-12-02_053000"))
-        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.live(), self.progress)
         self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
         self.assertEqual(manifest(self.snapshot("2026-12-02_053000")), newer)
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
@@ -1193,27 +1198,62 @@ class RemoveTree(SnapshotCase):
 
         self.hook(rename=rename)
         with self.assertRaises(Killed):
-            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
+            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.live(), self.progress)
         self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
         self.assertEqual(len(os.listdir(os.path.join(self.backup, b".trash"))), 1)
         self.script.os = os
-        self.at_backup(self.script.discard_leftovers, self.progress)
+        self.at_backup(self.script.discard_leftovers, self.live(), self.progress)
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
 
     def test_progress_is_reported_while_deleting(self):
         entries = len(manifest(self.snapshot("2026-12-01_053000")))
         os.makedirs(self.partial(b"half/copied"))
-        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.live(), self.progress)
         self.assertGreaterEqual(self.progress_calls, entries - 1)
         self.progress_calls = 0
-        self.at_backup(self.script.discard_leftovers, self.progress)
+        self.at_backup(self.script.discard_leftovers, self.live(), self.progress)
         self.assertGreaterEqual(self.progress_calls, 2)
 
     def test_leftovers_of_an_interrupted_run_are_removed(self):
         os.makedirs(self.partial(b"half/copied"))
-        self.at_backup(self.script.discard_leftovers, self.progress)
+        self.at_backup(self.script.discard_leftovers, self.live(), self.progress)
         self.assertFalse(os.path.lexists(self.partial()))
         self.assertEqual(self.snapshots(), ["2026-12-01_053000", "2026-12-02_053000"])
+
+
+class LiveFolderGuard(SnapshotCase):
+    """No delete may reach the live config folder, even if it sits inside the backup folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.rich_tree()
+        self.publish("2026-12-01_053000", self.build())
+
+    def test_emptying_trash_stops_at_a_live_folder_several_levels_down(self):
+        live = os.path.join(self.backup, b".trash", b"old", b"a", b"b", b"live")
+        self.write_at(os.path.join(live, b"app.db"), b"live data")
+        with self.assertRaises(self.script.RunFailed) as raised:
+            self.at_backup(self.script.discard_leftovers, os.stat(live), self.progress)
+        self.assertIn(".trash/old/a/b/live", str(raised.exception))
+        with open(os.path.join(live, b"app.db"), "rb") as kept:
+            self.assertEqual(kept.read(), b"live data")
+
+    def test_a_snapshot_holding_the_live_folder_several_levels_down_is_never_moved(self):
+        snapshot = self.snapshot("2026-12-01_053000")
+        live = os.path.join(snapshot, b"app", b"nested", b"deeper")
+        before = self.tree_identity(snapshot)
+        with self.assertRaises(self.script.RunFailed) as raised:
+            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", os.stat(live), self.progress)
+        self.assertIn("snapshots/2026-12-01_053000/app/nested/deeper", str(raised.exception))
+        self.assertEqual(self.snapshots(), ["2026-12-01_053000"])
+        self.assertEqual(self.tree_identity(snapshot), before)
+
+    def test_a_tree_that_is_the_live_folder_is_never_moved(self):
+        snapshot = self.snapshot("2026-12-01_053000")
+        before = self.tree_identity(snapshot)
+        with self.assertRaises(self.script.RunFailed):
+            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", os.stat(snapshot), self.progress)
+        self.assertEqual(self.tree_identity(snapshot), before)
 
 
 class Retention(unittest.TestCase):
@@ -1491,8 +1531,8 @@ class RunOnce(RunCase):
         self.deadline = self.script.Deadline()
         self.state = self.script.State()
 
-    def run_once(self, healthy=True, backup=None):
-        source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+    def run_once(self, healthy=True, backup=None, source=None):
+        source_fd = os.open(source or self.source, os.O_RDONLY | os.O_DIRECTORY)
         backup_fd = os.open(backup or self.backup, os.O_RDONLY | os.O_DIRECTORY)
         try:
             self.state = self.script.run_once(self.settings, self.state, source_fd, backup_fd, self.deadline, healthy)
@@ -1522,10 +1562,10 @@ class RunOnce(RunCase):
     def everything_under(self, root):
         return {path: entry for path, entry in manifest(root).items()}
 
-    def assert_refused_and_untouched(self, backup):
+    def assert_refused_and_untouched(self, backup, because="did not make"):
         before = self.everything_under(backup)
         self.run_once(backup=backup)
-        self.assertIn("did not make", self.state.last_failure)
+        self.assertIn(because, self.state.last_failure)
         self.assertIn("new, empty folder", self.state.last_failure)
         self.assertEqual(self.everything_under(backup), before, "nothing may be written to a folder that is not ours")
         self.assertEqual(self.lines("STARTED"), [])
@@ -1550,7 +1590,7 @@ class RunOnce(RunCase):
 
     def test_the_config_folder_itself_as_backup_folder_gets_nothing_written_into_it(self):
         self.rich_tree()
-        self.assert_refused_and_untouched(self.source)
+        self.assert_refused_and_untouched(self.source, because="CONFIG_BACKUP_ROOT is the config folder itself")
 
     def test_a_parent_of_the_config_folder_as_backup_folder_gets_nothing_written_into_it(self):
         self.rich_tree()
@@ -1577,6 +1617,68 @@ class RunOnce(RunCase):
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
         # The service runs as 0:0, so that is root in production.
         self.assertEqual((info.st_uid, info.st_gid), (os.geteuid(), os.getegid()))
+
+    def test_a_config_folder_that_is_one_of_our_own_folders_is_refused_and_nothing_changes(self):
+        # As when CONFIG_ROOT is pointed at a snapshot as a quick restore.
+        self.rich_tree()
+        self.run_once()
+        first = self.name()
+        os.makedirs(self.partial(b"half"))
+        os.makedirs(os.path.join(self.backup, b".trash", b"old"))
+        places = {
+            f"snapshot {first}": self.snapshot(first),
+            "snapshots": os.path.join(self.backup, b"snapshots"),
+            ".partial": os.path.join(self.backup, b".partial"),
+            ".trash": os.path.join(self.backup, b".trash"),
+        }
+        for where, live in places.items():
+            with self.subTest(where):
+                before = self.tree_identity(self.backup)
+                self.clock.advance(86400)
+                self.run_once(source=live)
+                self.assertIn(f"is {where} in the backup folder", self.state.last_failure)
+                self.assertIn("never used as the live config folder", self.state.last_failure)
+                self.assertEqual(self.tree_identity(self.backup), before)
+
+    def test_an_empty_config_folder_as_the_backup_folder_gets_nothing_written(self):
+        self.run_once(backup=self.source)
+        self.assertIn("CONFIG_BACKUP_ROOT is the config folder itself", self.state.last_failure)
+        self.assertEqual(os.listdir(self.source), [])
+
+    def test_a_live_folder_deep_inside_a_snapshot_stops_the_prune_and_stays_whole(self):
+        # CONFIG_ROOT=snapshots/<name>/app is deeper than the start-up check looks.
+        self.settings = self.script.parse_settings(
+            enabled_environment(MIN_FREE_MB="1", KEEP_DAILY="1", KEEP_WEEKLY="1")
+        )
+        self.rich_tree()
+        self.run_once()
+        live = self.snapshot(self.name(), b"app")
+        before = self.tree_identity(live)
+        self.clock.advance(86400)
+        self.run_once(source=live)
+        self.assertIn(f"snapshots/{self.name()}/app", self.state.last_failure)
+        self.assertIn(self.name(), self.snapshots())
+        self.assertEqual(self.tree_identity(live), before)
+
+    def test_a_config_folder_emptied_after_the_checks_is_not_published(self):
+        self.rich_tree()
+        prepare = self.script.prepare_backup
+
+        def prepare_then_empty(*args):
+            names = prepare(*args)
+            for name in os.listdir(self.source):
+                path = os.path.join(self.source, name)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.unlink(path)
+            return names
+
+        self.script.prepare_backup = prepare_then_empty
+        self.run_once()
+        self.assertIn("the config folder is empty", self.state.last_failure)
+        self.assertEqual(self.snapshots(), [])
+        self.assertFalse(os.path.lexists(self.partial()))
 
     def test_failure_is_recorded_then_cleared_by_the_next_success(self):
         self.run_once()  # the source is still empty

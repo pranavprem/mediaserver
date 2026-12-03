@@ -1245,19 +1245,60 @@ services:
             os.utime(file_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-        def delete_tree(parent_fd: int, name: bytes, progress: Callable[[], None]) -> None:
-            """Deletes a folder and everything below it, never following a symlink."""
+        def live_folder_reached(path: tuple[bytes, ...]) -> RunFailed:
+            return RunFailed(
+                f"{shown(path)} in the backup folder is the live config folder (CONFIG_ROOT points into the "
+                "backup folder), so it was neither moved nor deleted, and nothing below it was touched. Point "
+                "CONFIG_ROOT back at the live config folder; a snapshot must be copied out with cp -a, never used "
+                "as the live config folder"
+            )
+
+
+        def delete_tree(
+            parent_fd: int, name: bytes, live: StatLike, progress: Callable[[], None], path: tuple[bytes, ...]
+        ) -> None:
+            """Deletes a folder and everything below it, never following a symlink.
+
+            Never enters or removes the live config folder: should it sit anywhere
+            below, the run fails naming it, whatever (a) the start-up check let through.
+            """
+            info = lstat_at(name, parent_fd)
+            if info is not None and same_inode(info, live):
+                raise live_folder_reached(path)
             folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
             try:
                 for child in listing(folder_fd):
                     progress()
                     if is_folder(os.stat(child, dir_fd=folder_fd, follow_symlinks=False)):
-                        delete_tree(folder_fd, child, progress)
+                        delete_tree(folder_fd, child, live, progress, path + (child,))
                     else:
                         os.unlink(child, dir_fd=folder_fd)
             finally:
                 os.close(folder_fd)
             os.rmdir(name, dir_fd=parent_fd)
+
+
+        def find_folder(
+            parent_fd: int, name: bytes, wanted: StatLike, progress: Callable[[], None], path: tuple[bytes, ...]
+        ) -> tuple[bytes, ...] | None:
+            """Where the folder wanted is, at or below parent_fd/name; read only, never through a symlink."""
+            info = lstat_at(name, parent_fd)
+            if info is None or not is_folder(info):
+                return None
+            if same_inode(info, wanted):
+                return path
+            folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            try:
+                with os.scandir(folder_fd) as entries:
+                    folders = [os.fsencode(entry.name) for entry in entries if entry.is_dir(follow_symlinks=False)]
+                for child in folders:
+                    progress()
+                    found = find_folder(folder_fd, child, wanted, progress, path + (child,))
+                    if found is not None:
+                        return found
+            finally:
+                os.close(folder_fd)
+            return None
 
 
         class Builder:
@@ -1378,7 +1419,7 @@ services:
                 redone = 0
                 if recorded is not None and (current is None or not same_kind(recorded.source, current)):
                     # Gone, or replaced by an entry of another kind: the old copy goes first.
-                    self.discard(folder, name, target_fd)
+                    self.discard(folder, name, target_fd, path)
                     redone = int(is_copied(recorded.source))
                     recorded = None
                 if current is None:
@@ -1442,10 +1483,10 @@ services:
                     os.close(source_child)
                 return redone
 
-            def discard(self, folder: Entry, name: bytes, target_fd: int) -> None:
+            def discard(self, folder: Entry, name: bytes, target_fd: int, path: tuple[bytes, ...]) -> None:
                 recorded = folder.children.pop(name)
                 if is_folder(recorded.source):
-                    delete_tree(target_fd, name, self.progress)
+                    delete_tree(target_fd, name, self.root.source, self.progress, (PARTIAL,) + path)
                 elif is_copied(recorded.source):
                     os.unlink(name, dir_fd=target_fd)
 
@@ -1757,6 +1798,13 @@ services:
                     try:
                         builder = Builder(settings, source_fd, partial_fd, previous_fd, os.fstat(backup_fd), progress, now)
                         root = builder.copy_all()
+                        if not any(is_copied(entry.source) for entry in root.children.values()):
+                            # A missing disk or a wiped folder must not produce an empty
+                            # snapshot that then rotates the good ones away.
+                            raise RunFailed(
+                                "the config folder is empty, so nothing was copied and the existing snapshots are "
+                                "kept. Check that CONFIG_ROOT points at the right folder and that its disk is mounted"
+                            )
                         finish_folders(root, partial_fd, (), progress)
                         verify_snapshot(root, partial_fd, progress)
                     finally:
@@ -1769,10 +1817,10 @@ services:
             return root, builder
 
 
-        def discard_partial(backup_fd: int, failed: RunFailed) -> None:
+        def discard_partial(backup_fd: int, live: StatLike, failed: RunFailed) -> None:
             try:
                 # After a failure there is no deadline left to keep moving.
-                delete_tree(backup_fd, PARTIAL, lambda: None)
+                delete_tree(backup_fd, PARTIAL, live, lambda: None, (PARTIAL,))
             except FileNotFoundError:
                 pass  # the run failed before it was created
             except OSError as error:
@@ -1799,7 +1847,7 @@ services:
             try:
                 root, builder = copy_into_partial(settings, source_fd, backup_fd, previous, progress, now)
             except RunFailed as failed:
-                discard_partial(backup_fd, failed)
+                discard_partial(backup_fd, os.fstat(source_fd), failed)
                 raise
             return summarize(root, builder, started, now() - started)
 
@@ -1864,7 +1912,7 @@ services:
                 raise failure(f"publishing snapshots/{name}", error) from error
 
 
-        def remove_tree(backup_fd: int, relative: bytes, progress: Callable[[], None]) -> None:
+        def remove_tree(backup_fd: int, relative: bytes, live: StatLike, progress: Callable[[], None]) -> None:
             """Deletes a tree under the backup folder by first moving it into .trash.
 
             A kill half-way through a delete then never leaves a half-deleted tree under
@@ -1873,28 +1921,33 @@ services:
             *parents, name = relative.split(b"/")
             parent_fd = open_path(backup_fd, tuple(parents))
             try:
+                # Looked for before the move: a live config folder inside must not even
+                # change its path, or the apps would find an empty folder at their next start.
+                reached = find_folder(parent_fd, name, live, progress, tuple(parents) + (name,))
+                if reached is not None:
+                    raise live_folder_reached(reached)
                 trash_fd = ensure_folder(backup_fd, TRASH)
                 try:
                     # A unique name, in case an earlier delete of the same tree stopped half-way.
                     trashed = name + b"." + os.urandom(4).hex().encode()
                     os.rename(name, trashed, src_dir_fd=parent_fd, dst_dir_fd=trash_fd)
-                    delete_tree(trash_fd, trashed, progress)
+                    delete_tree(trash_fd, trashed, live, progress, (TRASH, trashed))
                 finally:
                     os.close(trash_fd)
             finally:
                 os.close(parent_fd)
 
 
-        def discard_leftovers(backup_fd: int, progress: Callable[[], None]) -> None:
+        def discard_leftovers(backup_fd: int, live: StatLike, progress: Callable[[], None]) -> None:
             """Removes what an interrupted run left behind: .partial and anything in .trash."""
             if lstat_at(PARTIAL, backup_fd) is not None:
-                remove_tree(backup_fd, PARTIAL, progress)
+                remove_tree(backup_fd, PARTIAL, live, progress)
             trash_fd = open_folder(TRASH, backup_fd)
             if trash_fd is None:
                 return
             try:
                 for name in listing(trash_fd):
-                    delete_tree(trash_fd, name, progress)
+                    delete_tree(trash_fd, name, live, progress, (TRASH, name))
             finally:
                 os.close(trash_fd)
 
@@ -2125,17 +2178,51 @@ services:
             return ", ".join(shortened) + more
 
 
-        def check_dedicated(backup_fd: int) -> None:
-            """Refuses a backup folder that holds anything this service did not make.
+        def live_folder_place(backup_fd: int, live: StatLike) -> str | None:
+            """Which of this service's own folders the config folder is, if it is one."""
+            if same_inode(os.fstat(backup_fd), live):
+                return "the backup folder itself"
+            for name in (SNAPSHOTS, PARTIAL, TRASH):
+                info = lstat_at(name, backup_fd)
+                if info is not None and same_inode(info, live):
+                    return name.decode()
+            snapshots_fd = open_folder(SNAPSHOTS, backup_fd)
+            if snapshots_fd is None:
+                return None
+            try:
+                for name in listing(snapshots_fd):
+                    info = lstat_at(name, snapshots_fd)
+                    if info is not None and same_inode(info, live):
+                        return f"snapshot {shown((name,))}"
+            finally:
+                os.close(snapshots_fd)
+            return None
 
-            Runs before anything is written there, state.json included: a folder that is
-            also the config folder, a parent of it or some other app's data must not get
-            root-only permissions, deletions or files of ours.
+
+        def check_dedicated(backup_fd: int, source_fd: int) -> None:
+            """Refuses a backup folder that is not this service's alone.
+
+            Runs before anything is written there, state.json included. The folder may
+            hold only what this service makes, and the config folder must not be one of
+            those: a CONFIG_ROOT pointed at a snapshot as a quick restore would otherwise
+            have snapshots renamed into it and leftovers deleted from it.
             """
             try:
+                place = live_folder_place(backup_fd, os.fstat(source_fd))
                 foreign = sorted(set(listing(backup_fd)) - OWN_ENTRIES)
             except OSError as error:
                 raise failure("reading the backup folder", error) from error
+            if place == "the backup folder itself":
+                raise ForeignFolder(
+                    "CONFIG_BACKUP_ROOT is the config folder itself, so nothing was written to it. Point "
+                    "CONFIG_BACKUP_ROOT at a new, empty folder on another disk and redeploy"
+                )
+            if place is not None:
+                raise ForeignFolder(
+                    f"the config folder (CONFIG_ROOT) is {place} in the backup folder, so nothing was written. A "
+                    "snapshot must be copied out with cp -a, never used as the live config folder: copy it to a "
+                    "fresh folder outside the backup folder, point CONFIG_ROOT there and redeploy"
+                )
             if foreign:
                 raise ForeignFolder(
                     f"the backup folder holds entries this service did not make ({first_names(foreign)}), so "
@@ -2144,34 +2231,14 @@ services:
                 )
 
 
-        def check_source(source_fd: int, backup_fd: int) -> None:
-            try:
-                empty = not os.listdir(source_fd)
-                itself = same_inode(os.fstat(source_fd), os.fstat(backup_fd))
-            except OSError as error:
-                raise failure("reading the config folder", error) from error
-            if itself:
-                raise RunFailed(
-                    "CONFIG_BACKUP_ROOT is the config folder itself, so each snapshot would be copied into the next "
-                    "and nothing was copied. Point CONFIG_BACKUP_ROOT at a folder on another disk and redeploy"
-                )
-            if empty:
-                # A missing disk or a wiped folder must not produce an empty snapshot
-                # that then rotates the good ones away.
-                raise RunFailed(
-                    "the config folder is empty, so nothing was copied and the existing snapshots are kept. Check "
-                    "that CONFIG_ROOT points at the right folder and that its disk is mounted"
-                )
-
-
-        def prepare_backup(backup_fd: int, progress: Callable[[], None]) -> list[str]:
+        def prepare_backup(backup_fd: int, live: StatLike, progress: Callable[[], None]) -> list[str]:
             """Makes the backup folder private, removes leftovers, and returns the published snapshots."""
             try:
                 # Snapshots keep other users' files and set-id bits: only root may look
                 # inside. The service runs as 0:0, so the folder becomes root's.
                 os.chown(backup_fd, os.geteuid(), os.getegid())
                 os.chmod(backup_fd, 0o700)
-                discard_leftovers(backup_fd, progress)
+                discard_leftovers(backup_fd, live, progress)
                 return list_snapshots(backup_fd)
             except OSError as error:
                 raise failure("preparing the backup folder", error) from error
@@ -2260,10 +2327,10 @@ services:
             return dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0, run_started=0.0)
 
 
-        def prune(backup_fd: int, state: State, settings: Settings, progress: Callable[[], None]) -> None:
+        def prune(backup_fd: int, state: State, settings: Settings, live: StatLike, progress: Callable[[], None]) -> None:
             held = set(state.holds)
             for name in select_prunable(list_snapshots(backup_fd), held, settings.keep_daily, settings.keep_weekly):
-                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode(), progress)
+                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode(), live, progress)
                 log(f"PRUNED: snapshot {name}")
 
 
@@ -2278,9 +2345,12 @@ services:
         def take_snapshot(
             settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
         ) -> None:
-            check_dedicated(backup_fd)
-            check_source(source_fd, backup_fd)
-            names = prepare_backup(backup_fd, progress)
+            check_dedicated(backup_fd, source_fd)
+            try:
+                live = os.fstat(source_fd)
+            except OSError as error:
+                raise failure("reading the config folder", error) from error
+            names = prepare_backup(backup_fd, live, progress)
             # Left behind if this process dies mid-run, so the next start can count
             # the run as failed instead of copying, dying and retrying for ever.
             keeper.save(dataclasses.replace(keeper.current, run_started=time.time()), "before the run")
@@ -2301,7 +2371,7 @@ services:
             # Saved before pruning: from here on, a kill is not a failed run.
             keeper.save(state_after_publish(keeper.current, summary.unsettled), f"after publishing {name}")
             try:
-                prune(backup_fd, keeper.current, settings, progress)
+                prune(backup_fd, keeper.current, settings, live, progress)
             except OSError as error:
                 raise failure(f"after publishing {name}, pruning old snapshots", error) from error
 
@@ -2372,7 +2442,7 @@ services:
                 log(f"STATE: {error}. The stopped run counts as interrupted at the next start")
 
 
-        def settle_unfinished_run(settings: Settings, state: State, backup_fd: int) -> tuple[State, bool]:
+        def settle_unfinished_run(settings: Settings, state: State, backup_fd: int, source_fd: int) -> tuple[State, bool]:
             """Accounts at start for a run that state.json says started but never finished.
 
             Returns the state and whether the run counts as failed. One that published
@@ -2382,7 +2452,7 @@ services:
             """
             keeper = StateKeeper(backup_fd, state)
             try:
-                check_dedicated(backup_fd)
+                check_dedicated(backup_fd, source_fd)
             except RunFailed as error:
                 # Nothing is written to a folder that is not ours; the first run says so.
                 log(f"STATE: the unfinished run is left alone for now: {error}")
@@ -2472,7 +2542,7 @@ services:
                 # Waits use the monotonic clock, so a time sync cannot skip or stretch them.
                 self.next_attempt = time.monotonic() + settings.startup_delay_seconds
                 if self.state.run_started:
-                    self.state, failed = settle_unfinished_run(settings, self.state, backup_fd)
+                    self.state, failed = settle_unfinished_run(settings, self.state, backup_fd, source_fd)
                     if failed:
                         self.next_attempt = time.monotonic() + settings.retry_seconds
 
