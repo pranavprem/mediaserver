@@ -663,15 +663,47 @@ services:
     command:
       - |
         import dataclasses
+        import errno
+        import json
         import os
         import re
         import signal
+        import stat
         import time
-        from collections.abc import Mapping
+        from collections.abc import Callable, Mapping
 
         HEALTH_FILE = "/tmp/healthy-until"
         NAME_FORMAT = "%Y-%m-%d_%H%M%S"
+        PARTIAL = b".partial"
+        SNAPSHOTS = b"snapshots"
+        # Every copy is written under a random name and renamed into place, so no
+        # name in a snapshot tree is ever opened for writing.
+        TEMPORARY_PREFIX = b".config-backup-"
         DAY_SECONDS = 86400
+        MEGABYTE = 1024 * 1024
+        CHUNK_BYTES = MEGABYTE
+        PROGRESS_BYTES = 64 * MEGABYTE
+        # Seconds before each settle walk; the last one repeats.
+        SETTLE_WAITS = (1, 2, 4, 8)
+        FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        # O_NONBLOCK: an entry swapped for a fifo after it was listed would
+        # otherwise block the open until something writes to the fifo.
+        READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        # What must match between two looks at a source entry for it to count as
+        # unchanged. ctime catches a write that kept size and modification time.
+        STATE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns")
+        DISK_FULL = "The disk is full. Free up space on the backup disk or point CONFIG_BACKUP_ROOT at a bigger one"
+        REFUSED = "Even root was refused. Check that the service still has its four capabilities (cap_add)"
+        ERROR_ADVICE = {
+            errno.ENOSPC: DISK_FULL,
+            errno.EDQUOT: DISK_FULL,
+            errno.EROFS: "The filesystem is read-only, which usually means the kernel found errors on it. Check the disk",
+            errno.EIO: "The disk reported a read or write error. Check the health of both disks",
+            errno.EACCES: REFUSED,
+            errno.EPERM: REFUSED,
+        }
+        DEFAULT_ADVICE = "Check the disks and the messages above; the run is retried automatically"
         TIME_OF_DAY = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
         WHOLE_NUMBER = re.compile(r"[0-9]+")
         NUMBER_SETTINGS = (
@@ -695,6 +727,10 @@ services:
 
         class SettingsError(Exception):
             """A setting in the service's environment is missing or invalid."""
+
+
+        class RunFailed(Exception):
+            """A run could not produce a complete snapshot. The message says why and what to do."""
 
 
         class Stopped(BaseException):
@@ -730,6 +766,45 @@ services:
             @property
             def enabled(self) -> bool:
                 return self.root != ""
+
+
+        @dataclasses.dataclass(frozen=True, slots=True)
+        class Entry:
+            """One name in the snapshot being built, and the source state its copy reflects."""
+
+            source: os.stat_result
+            # Bytes written; differs from source.st_size if the file grew while it was read.
+            size: int = 0
+            # False when the source changed while it was read: the next settle walk redoes it.
+            clean: bool = True
+            # Hardlinked to the previous snapshot's copy instead of copied.
+            linked: bool = False
+            target: bytes | None = None
+            children: dict[bytes, "Entry"] | None = None
+
+
+        @dataclasses.dataclass(frozen=True)
+        class RunSummary:
+            """What one run copied. Stored inside the snapshot it describes."""
+
+            entries: int
+            bytes: int
+            copied_files: int
+            linked_files: int
+            skipped_special: int
+            # Per top-level entry. A name that is not UTF-8 is kept the way
+            # os.fsdecode gives it (surrogate escapes), which JSON carries as is.
+            folders: dict[str, dict[str, int]]
+            unsettled: list[str]
+            started: float
+            seconds: float
+
+            def to_json(self) -> str:
+                return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
+
+            @classmethod
+            def from_json(cls, text: str) -> "RunSummary":
+                return cls(**json.loads(text))
 
 
         def log(message: str) -> None:
@@ -828,6 +903,636 @@ services:
                 moment += 1
                 name = snapshot_name(moment)
             return name
+
+
+        def is_folder(info: os.stat_result) -> bool:
+            return stat.S_ISDIR(info.st_mode)
+
+
+        def is_copied(info: os.stat_result) -> bool:
+            """Folders, files and symlinks are copied; fifos, sockets and devices are skipped."""
+            return stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+
+
+        def same_kind(first: os.stat_result, second: os.stat_result) -> bool:
+            return stat.S_IFMT(first.st_mode) == stat.S_IFMT(second.st_mode)
+
+
+        def same_inode(first: os.stat_result, second: os.stat_result) -> bool:
+            return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+        def unchanged(recorded: os.stat_result, current: os.stat_result) -> bool:
+            return all(getattr(recorded, field) == getattr(current, field) for field in STATE_FIELDS)
+
+
+        def link_or_copy(source: os.stat_result, previous: os.stat_result | None) -> str:
+            """Returns "link" when the previous snapshot already holds this exact regular file, else "copy"."""
+            if previous is None or not stat.S_ISREG(source.st_mode):
+                return "copy"
+            same = (
+                source.st_mode == previous.st_mode
+                and source.st_size == previous.st_size
+                and source.st_mtime_ns == previous.st_mtime_ns
+                and source.st_uid == previous.st_uid
+                and source.st_gid == previous.st_gid
+            )
+            return "link" if same else "copy"
+
+
+        def is_clean(before: os.stat_result, after: os.stat_result, read_started: float, racy_seconds: int) -> bool:
+            """True when a file cannot have changed while it was read.
+
+            Its state must be the same before and after the read, and its modification
+            time must be at least racy_seconds away from the start of the read: a write
+            in the same tick of a coarse clock leaves the time as it was (git's
+            racy-clean rule). A time far in the future counts as clear, because any
+            write would move it back to now.
+            """
+            racy = abs(read_started - after.st_mtime_ns / 1e9) < racy_seconds
+            return unchanged(before, after) and not racy
+
+
+        def shown(path: tuple[bytes, ...]) -> str:
+            """A path for a log line. Bytes that are not UTF-8 and control characters are
+            escaped, so a file name cannot forge or split a line."""
+            text = b"/".join(path).decode("utf-8", "backslashreplace") or "."
+            return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+
+
+        def failure(action: str, path: tuple[bytes, ...], error: OSError) -> RunFailed:
+            code = errno.errorcode.get(error.errno, str(error.errno))
+            advice = ERROR_ADVICE.get(error.errno, DEFAULT_ADVICE)
+            return RunFailed(f"{action} {shown(path)} failed: {error.strerror} ({code}). {advice}")
+
+
+        def listing(folder_fd: int) -> list[bytes]:
+            return sorted(os.fsencode(name) for name in os.listdir(folder_fd))
+
+
+        def lstat_at(name: bytes, folder_fd: int) -> os.stat_result | None:
+            """The entry's own state, never a symlink's target; None once it is gone."""
+            try:
+                return os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+
+
+        def open_folder(name: bytes, parent_fd: int, expected: os.stat_result | None = None) -> int | None:
+            """A handle on a folder, never through a symlink.
+
+            None when it is gone, is no longer a folder, or (given expected) is no
+            longer the folder that was listed. O_NOFOLLOW turns a symlink into
+            ENOTDIR or ELOOP instead of following it.
+            """
+            try:
+                folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None
+                raise
+            if expected is not None and not same_inode(os.fstat(folder_fd), expected):
+                os.close(folder_fd)
+                return None
+            return folder_fd
+
+
+        def open_source_file(name: bytes, folder_fd: int, expected: os.stat_result) -> int | None:
+            """A handle for reading a regular file; None when it is gone or is no longer that file."""
+            try:
+                file_fd = os.open(name, READ_FLAGS, dir_fd=folder_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None
+                raise
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode) or not same_inode(info, expected):
+                os.close(file_fd)
+                return None
+            return file_fd
+
+
+        def temporary_name() -> bytes:
+            return TEMPORARY_PREFIX + os.urandom(8).hex().encode()
+
+
+        def write_all(file_fd: int, data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(file_fd, view) :]
+
+
+        def apply_metadata(file_fd: int, info: os.stat_result) -> None:
+            """Owner, mode and times from the source, set through a handle on the copy.
+
+            The owner goes first because changing it clears set-id bits; the times go
+            last because nothing after them may write to the copy.
+            """
+            os.chown(file_fd, info.st_uid, info.st_gid)
+            os.chmod(file_fd, stat.S_IMODE(info.st_mode))
+            os.utime(file_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+        def delete_tree(parent_fd: int, name: bytes) -> None:
+            """Deletes a folder and everything below it, never following a symlink."""
+            folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            try:
+                for child in listing(folder_fd):
+                    if is_folder(os.stat(child, dir_fd=folder_fd, follow_symlinks=False)):
+                        delete_tree(folder_fd, child)
+                    else:
+                        os.unlink(child, dir_fd=folder_fd)
+            finally:
+                os.close(folder_fd)
+            os.rmdir(name, dir_fd=parent_fd)
+
+
+        class Builder:
+            """Copies the source into .partial and keeps the copy in line with it while apps write.
+
+            Each top-level entry gets a copy pass and then settle walks until one walk
+            finds nothing to redo. Anything redone is written under a temporary name and
+            renamed over the old copy, so a file linked from the previous snapshot is
+            replaced in this tree and never changed.
+            """
+
+            def __init__(
+                self,
+                settings: Settings,
+                source_fd: int,
+                partial_fd: int,
+                previous_fd: int | None,
+                progress: Callable[[], None],
+                now: Callable[[], float],
+            ) -> None:
+                self.settings = settings
+                self.source_fd = source_fd
+                self.partial_fd = partial_fd
+                self.previous_fd = previous_fd
+                self.progress = progress
+                self.now = now
+                self.root = Entry(os.fstat(source_fd), children={})
+                # Source files with several names, by (st_dev, st_ino): the path and
+                # entry of this tree's copy, so the other names link to it.
+                self.copies: dict[tuple[int, int], tuple[tuple[bytes, ...], Entry]] = {}
+                self.unsettled: list[str] = []
+
+            def copy_all(self) -> Entry:
+                for name in listing(self.source_fd):
+                    if not self.settle(name):
+                        self.unsettled.append(os.fsdecode(name))
+                # The root's own times change as top-level entries come and go.
+                self.root = dataclasses.replace(self.root, source=os.fstat(self.source_fd))
+                return self.root
+
+            def settle(self, name: bytes) -> bool:
+                """Copies one top-level entry, then walks it again until nothing changed."""
+                fds = (self.source_fd, self.partial_fd, self.previous_fd)
+                self.reconcile(self.root, name, *fds, (name,))
+                for walk in range(self.settings.settle_passes):
+                    time.sleep(SETTLE_WAITS[min(walk, len(SETTLE_WAITS) - 1)])
+                    if self.reconcile(self.root, name, *fds, (name,)) == 0:
+                        return True
+                return False
+
+            def reconcile(
+                self,
+                folder: Entry,
+                name: bytes,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                """Brings one name in the copy in line with the source; returns how many entries were redone."""
+                self.progress()
+                try:
+                    return self.reconcile_entry(folder, name, source_fd, target_fd, previous_fd, path)
+                except OSError as error:
+                    raise failure("copying", path, error) from error
+
+            def reconcile_entry(
+                self,
+                folder: Entry,
+                name: bytes,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                current = lstat_at(name, source_fd)
+                recorded = folder.children.get(name)
+                redone = 0
+                if recorded is not None and (current is None or not same_kind(recorded.source, current)):
+                    # Gone, or replaced by an entry of another kind: the old copy goes first.
+                    self.discard(folder, name, target_fd)
+                    redone = int(is_copied(recorded.source))
+                    recorded = None
+                if current is None:
+                    return redone
+                if not is_copied(current):
+                    # Never copied, so a busy fifo or socket cannot keep a folder unsettled.
+                    folder.children[name] = Entry(current)
+                    return redone
+                if is_folder(current):
+                    return redone + self.reconcile_folder(
+                        folder, name, current, recorded, source_fd, target_fd, previous_fd, path
+                    )
+                if recorded is not None and recorded.clean and unchanged(recorded.source, current):
+                    return redone
+                if stat.S_ISLNK(current.st_mode):
+                    self.copy_symlink(folder, name, current, source_fd, target_fd)
+                else:
+                    self.copy_file(folder, name, current, source_fd, target_fd, previous_fd, path)
+                return redone + 1
+
+            def reconcile_folder(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                recorded: Entry | None,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                source_child = open_folder(name, source_fd, current)
+                if source_child is None:
+                    # Gone or replaced since it was listed; the next walk sees what it is now.
+                    return 1
+                try:
+                    redone = int(recorded is None or not unchanged(recorded.source, current))
+                    if recorded is None:
+                        os.mkdir(name, 0o700, dir_fd=target_fd)
+                        recorded = Entry(current, children={})
+                    entry = dataclasses.replace(recorded, source=current)
+                    folder.children[name] = entry
+                    target_child = os.open(name, FOLDER_FLAGS, dir_fd=target_fd)
+                    previous_child = None if previous_fd is None else open_folder(name, previous_fd)
+                    try:
+                        for child in sorted(set(listing(source_child)) | set(entry.children)):
+                            redone += self.reconcile(entry, child, source_child, target_child, previous_child, path + (child,))
+                    finally:
+                        os.close(target_child)
+                        if previous_child is not None:
+                            os.close(previous_child)
+                finally:
+                    os.close(source_child)
+                return redone
+
+            def discard(self, folder: Entry, name: bytes, target_fd: int) -> None:
+                recorded = folder.children.pop(name)
+                if is_folder(recorded.source):
+                    delete_tree(target_fd, name)
+                elif is_copied(recorded.source):
+                    os.unlink(name, dir_fd=target_fd)
+
+            def record(self, folder: Entry, name: bytes, entry: Entry, path: tuple[bytes, ...]) -> None:
+                folder.children[name] = entry
+                if entry.source.st_nlink > 1:
+                    self.copies[(entry.source.st_dev, entry.source.st_ino)] = (path, entry)
+
+            def lookup(self, path: tuple[bytes, ...]) -> Entry | None:
+                entry = self.root
+                for name in path:
+                    entry = (entry.children or {}).get(name)
+                    if entry is None:
+                        return None
+                return entry
+
+            def open_copy_folder(self, path: tuple[bytes, ...]) -> int:
+                folder_fd = os.dup(self.partial_fd)
+                for name in path:
+                    child = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                    os.close(folder_fd)
+                    folder_fd = child
+                return folder_fd
+
+            def copy_symlink(self, folder: Entry, name: bytes, current: os.stat_result, source_fd: int, target_fd: int) -> None:
+                try:
+                    link_target = os.readlink(name, dir_fd=source_fd)
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.EINVAL):
+                        return  # gone, or no longer a symlink: the next walk sees what it is now
+                    raise
+                after = lstat_at(name, source_fd)
+                temporary = temporary_name()
+                os.symlink(link_target, temporary, dir_fd=target_fd)
+                # Owner and times of the link itself. A symlink has no mode of its own
+                # on Linux, so none is set.
+                os.chown(temporary, current.st_uid, current.st_gid, dir_fd=target_fd, follow_symlinks=False)
+                times = (current.st_atime_ns, current.st_mtime_ns)
+                os.utime(temporary, ns=times, dir_fd=target_fd, follow_symlinks=False)
+                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                clean = after is not None and unchanged(current, after)
+                folder.children[name] = Entry(current, clean=clean, target=link_target)
+
+            def copy_file(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> None:
+                if self.link_other_name(folder, name, current, target_fd, path):
+                    return
+                previous = None if previous_fd is None else lstat_at(name, previous_fd)
+                if link_or_copy(current, previous) == "link" and self.link_previous(
+                    folder, name, current, source_fd, target_fd, previous_fd, path
+                ):
+                    return
+                self.copy_contents(folder, name, current, source_fd, target_fd, path)
+
+            def link_other_name(
+                self, folder: Entry, name: bytes, current: os.stat_result, target_fd: int, path: tuple[bytes, ...]
+            ) -> bool:
+                """Reproduces a source hardlink by linking to this tree's copy of the same file."""
+                if current.st_nlink < 2 or (current.st_dev, current.st_ino) not in self.copies:
+                    return False
+                other_path, other = self.copies[(current.st_dev, current.st_ino)]
+                if self.lookup(other_path) is not other or not other.clean or not unchanged(other.source, current):
+                    return False
+                temporary = temporary_name()
+                parent_fd = self.open_copy_folder(other_path[:-1])
+                try:
+                    if not try_link(other_path[-1], parent_fd, temporary, target_fd):
+                        return False
+                finally:
+                    os.close(parent_fd)
+                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                self.record(folder, name, other, path)
+                return True
+
+            def link_previous(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int,
+                path: tuple[bytes, ...],
+            ) -> bool:
+                decided = self.now()
+                temporary = temporary_name()
+                if not try_link(name, previous_fd, temporary, target_fd):
+                    return False
+                after = lstat_at(name, source_fd)
+                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                clean = after is not None and is_clean(current, after, decided, self.settings.racy_seconds)
+                self.record(folder, name, Entry(current, size=current.st_size, clean=clean, linked=True), path)
+                return True
+
+            def copy_contents(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                path: tuple[bytes, ...],
+            ) -> None:
+                reader = open_source_file(name, source_fd, current)
+                if reader is None:
+                    return  # gone or replaced since it was listed: the next walk sees what it is now
+                temporary = temporary_name()
+                try:
+                    self.check_free_space(target_fd)
+                    read_started = self.now()
+                    before = os.fstat(reader)
+                    writer = os.open(temporary, CREATE_FLAGS, 0o600, dir_fd=target_fd)
+                    try:
+                        size = self.copy_bytes(reader, writer)
+                        after = os.fstat(reader)
+                        apply_metadata(writer, before)
+                    finally:
+                        os.close(writer)
+                finally:
+                    os.close(reader)
+                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                clean = is_clean(before, after, read_started, self.settings.racy_seconds)
+                self.record(folder, name, Entry(before, size=size, clean=clean), path)
+
+            def copy_bytes(self, reader: int, writer: int) -> int:
+                copied = 0
+                next_progress = PROGRESS_BYTES
+                while chunk := os.read(reader, CHUNK_BYTES):
+                    write_all(writer, chunk)
+                    copied += len(chunk)
+                    if copied >= next_progress:
+                        next_progress += PROGRESS_BYTES
+                        self.progress()
+                        self.check_free_space(writer)
+                return copied
+
+            def check_free_space(self, file_fd: int) -> None:
+                usage = os.fstatvfs(file_fd)
+                free_mb = usage.f_bavail * usage.f_frsize // MEGABYTE
+                if free_mb < self.settings.min_free_mb:
+                    raise RunFailed(
+                        f"the backup disk is down to {free_mb} MB free, under MIN_FREE_MB "
+                        f"({self.settings.min_free_mb} MB), so the copy stopped. The unfinished snapshot is "
+                        "removed and earlier ones are untouched. Free up space on that disk or point "
+                        "CONFIG_BACKUP_ROOT at a bigger one"
+                    )
+
+
+        def try_link(name: bytes, source_folder_fd: int, temporary: bytes, target_fd: int) -> bool:
+            """Hardlinks an existing copy under a temporary name; False when the inode has too many links."""
+            try:
+                os.link(name, temporary, src_dir_fd=source_folder_fd, dst_dir_fd=target_fd, follow_symlinks=False)
+            except OSError as error:
+                if error.errno == errno.EMLINK:
+                    return False
+                raise
+            return True
+
+
+        def finish_folders(folder: Entry, folder_fd: int, path: tuple[bytes, ...]) -> None:
+            """Gives every copied folder its source owner, mode and times, deepest first,
+            because adding entries to a folder changes its times."""
+            try:
+                for name, entry in folder.children.items():
+                    if is_folder(entry.source):
+                        child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                        try:
+                            finish_folders(entry, child_fd, path + (name,))
+                        finally:
+                            os.close(child_fd)
+                apply_metadata(folder_fd, folder.source)
+            except OSError as error:
+                raise failure("setting owner, mode and times on", path, error) from error
+
+
+        def entry_differences(
+            entry: Entry, actual: os.stat_result, actual_target: bytes | None, path: tuple[bytes, ...]
+        ) -> list[str]:
+            recorded = entry.source
+            if not same_kind(recorded, actual):
+                return [f"{shown(path)} is a different kind of entry"]
+            checks = [
+                ("owner", recorded.st_uid, actual.st_uid),
+                ("group", recorded.st_gid, actual.st_gid),
+                ("modification time", recorded.st_mtime_ns, actual.st_mtime_ns),
+            ]
+            if not stat.S_ISLNK(recorded.st_mode):
+                checks.append(("mode", oct(stat.S_IMODE(recorded.st_mode)), oct(stat.S_IMODE(actual.st_mode))))
+            if stat.S_ISREG(recorded.st_mode):
+                checks.append(("size", entry.size, actual.st_size))
+            if stat.S_ISLNK(recorded.st_mode):
+                checks.append(("symlink target", entry.target, actual_target))
+            return [f"{shown(path)} has {what} {found}, not {wanted}" for what, wanted, found in checks if wanted != found]
+
+
+        def differences_below(folder: Entry, folder_fd: int, path: tuple[bytes, ...]) -> list[str]:
+            try:
+                expected = {name for name, entry in folder.children.items() if is_copied(entry.source)}
+                found = set(listing(folder_fd))
+                differences = [f"{shown(path + (name,))} is not in the source" for name in sorted(found - expected)]
+                differences += [f"{shown(path + (name,))} is missing" for name in sorted(expected - found)]
+                for name in sorted(expected & found):
+                    entry = folder.children[name]
+                    actual = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+                    actual_target = os.readlink(name, dir_fd=folder_fd) if stat.S_ISLNK(actual.st_mode) else None
+                    found_here = entry_differences(entry, actual, actual_target, path + (name,))
+                    differences += found_here
+                    if is_folder(actual) and not found_here:
+                        child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                        try:
+                            differences += differences_below(entry, child_fd, path + (name,))
+                        finally:
+                            os.close(child_fd)
+            except OSError as error:
+                raise failure("verifying", path, error) from error
+            return differences
+
+
+        def verify_snapshot(root: Entry, partial_fd: int) -> None:
+            """Fails the run unless every entry matches what was recorded when it was copied.
+
+            Catches a filesystem that quietly drops owners, modes, times or set-id bits.
+            """
+            differences = entry_differences(root, os.fstat(partial_fd), None, ())
+            differences += differences_below(root, partial_fd, ())
+            if differences:
+                more = f" (and {len(differences) - 3} more)" if len(differences) > 3 else ""
+                raise RunFailed(
+                    f"the copy does not match the source as it was read: {'; '.join(differences[:3])}{more}. "
+                    "It was not published. If this repeats, the backup disk's filesystem may not keep owners, "
+                    "modes, times or set-id bits; use a Linux filesystem such as ext4 or btrfs"
+                )
+
+
+        def tally(entry: Entry, counts: dict[str, int]) -> None:
+            """Adds an entry and everything below it to counts."""
+            if not is_copied(entry.source):
+                counts["skipped_special"] += 1
+                return
+            counts["entries"] += 1
+            if stat.S_ISREG(entry.source.st_mode):
+                counts["bytes"] += entry.size
+                counts["linked_files" if entry.linked else "copied_files"] += 1
+            for child in (entry.children or {}).values():
+                tally(child, counts)
+
+
+        def summarize(root: Entry, unsettled: list[str], started: float, seconds: float) -> RunSummary:
+            totals = dict.fromkeys(("entries", "bytes", "copied_files", "linked_files", "skipped_special"), 0)
+            folders = {}
+            for name, entry in root.children.items():
+                counts = dict.fromkeys(totals, 0)
+                tally(entry, counts)
+                if is_copied(entry.source):
+                    folders[os.fsdecode(name)] = {"entries": counts["entries"], "bytes": counts["bytes"]}
+                for key, count in counts.items():
+                    totals[key] += count
+            return RunSummary(**totals, folders=folders, unsettled=unsettled, started=started, seconds=seconds)
+
+
+        def open_previous(backup_fd: int, previous: str | None) -> int | None:
+            if previous is None:
+                return None
+            path = (SNAPSHOTS, previous.encode())
+            try:
+                snapshots_fd = os.open(SNAPSHOTS, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    return os.open(path[1], FOLDER_FLAGS, dir_fd=snapshots_fd)
+                finally:
+                    os.close(snapshots_fd)
+            except OSError as error:
+                raise failure("opening the previous snapshot", path, error) from error
+
+
+        def copy_into_partial(
+            settings: Settings,
+            source_fd: int,
+            backup_fd: int,
+            previous: str | None,
+            progress: Callable[[], None],
+            now: Callable[[], float],
+        ) -> tuple[Entry, list[str]]:
+            # The steps below wrap errors with the path they concern; this catches the
+            # rest, so a failure always arrives as RunFailed.
+            try:
+                os.mkdir(PARTIAL, 0o700, dir_fd=backup_fd)
+                partial_fd = os.open(PARTIAL, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    previous_fd = open_previous(backup_fd, previous)
+                    try:
+                        builder = Builder(settings, source_fd, partial_fd, previous_fd, progress, now)
+                        root = builder.copy_all()
+                        finish_folders(root, partial_fd, ())
+                        verify_snapshot(root, partial_fd)
+                    finally:
+                        if previous_fd is not None:
+                            os.close(previous_fd)
+                finally:
+                    os.close(partial_fd)
+            except OSError as error:
+                raise failure("building", (PARTIAL,), error) from error
+            return root, builder.unsettled
+
+
+        def discard_partial(backup_fd: int, failed: RunFailed) -> None:
+            try:
+                delete_tree(backup_fd, PARTIAL)
+            except FileNotFoundError:
+                pass  # the run failed before it was created
+            except OSError as error:
+                raise RunFailed(
+                    f"{failed}. The unfinished snapshot could not be removed either ({error.strerror}); "
+                    "that is tried again at the next start"
+                ) from error
+
+
+        def build_snapshot(
+            settings: Settings,
+            source_fd: int,
+            backup_fd: int,
+            previous: str | None,
+            progress: Callable[[], None],
+            now: Callable[[], float],
+        ) -> RunSummary:
+            """Copies the source into .partial, settles, finishes and verifies it.
+
+            Unchanged files are hardlinked to the previous snapshot. On success .partial
+            holds the finished tree; on RunFailed it has been removed.
+            """
+            started = now()
+            try:
+                root, unsettled = copy_into_partial(settings, source_fd, backup_fd, previous, progress, now)
+            except RunFailed as failed:
+                discard_partial(backup_fd, failed)
+                raise
+            return summarize(root, unsettled, started, now() - started)
 
 
         class Deadline:

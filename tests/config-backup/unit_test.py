@@ -21,9 +21,11 @@ throwaway container with the service's own flags:
 """
 
 import calendar
+import errno
 import os
 import pathlib
 import re
+import stat
 import tempfile
 import time
 import types
@@ -33,6 +35,12 @@ COMPOSE_FILE = pathlib.Path(__file__).resolve().parents[2] / "docker-compose.yam
 SERVICE_MARKER = "    container_name: config-backup"
 SCRIPT_INDENT = " " * 8
 LOS_ANGELES = "America/Los_Angeles"
+IS_ROOT = os.geteuid() == 0
+NEEDS_ROOT = "needs root to give files other owners; run this file in the container described at the top"
+# Fixture files carry this modification time, well clear of the racy window.
+OLD_NS = 1_577_934_245_000_000_000
+OTHER_UID, OTHER_GID = 1234, 5678
+SECRET = b"must never be copied"
 
 # Local time is UTC unless a test says otherwise, so dates below read as written.
 os.environ["TZ"] = "UTC"
@@ -294,6 +302,492 @@ class Schedule(unittest.TestCase):
             names = ["2026-11-01_013000"]
             name = self.script.next_name(utc("2026-11-01 09:15:00"), names)
             self.assertGreater(name, names[-1])
+
+
+def stat_like(**changes):
+    """An object with the stat fields the script compares, for the pure rules."""
+    fields = {
+        "st_mode": stat.S_IFREG | 0o644,
+        "st_ino": 42,
+        "st_dev": 7,
+        "st_nlink": 1,
+        "st_uid": 1000,
+        "st_gid": 1000,
+        "st_size": 100,
+        "st_atime_ns": OLD_NS,
+        "st_mtime_ns": OLD_NS,
+        "st_ctime_ns": OLD_NS,
+    }
+    return types.SimpleNamespace(**{**fields, **changes})
+
+
+class Rules(unittest.TestCase):
+    """link_or_copy and is_clean on their own."""
+
+    def setUp(self):
+        self.script = load_script()
+
+    def test_link_only_when_size_time_mode_and_owner_all_match(self):
+        self.assertEqual(self.script.link_or_copy(stat_like(), stat_like(st_ino=99, st_dev=8)), "link")
+        for change in (
+            {"st_size": 101},
+            {"st_mtime_ns": OLD_NS + 1},
+            {"st_mode": stat.S_IFREG | 0o600},
+            {"st_uid": 1001},
+            {"st_gid": 1001},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.script.link_or_copy(stat_like(**change), stat_like()), "copy")
+
+    def test_copy_when_there_is_no_previous_file_or_either_is_not_a_regular_file(self):
+        self.assertEqual(self.script.link_or_copy(stat_like(), None), "copy")
+        link = stat_like(st_mode=stat.S_IFLNK | 0o777)
+        self.assertEqual(self.script.link_or_copy(link, link), "copy")
+        self.assertEqual(self.script.link_or_copy(stat_like(), link), "copy")
+
+    def test_clean_when_unchanged_and_modified_well_before_the_read(self):
+        read_started = OLD_NS / 1e9 + 10
+        self.assertTrue(self.script.is_clean(stat_like(), stat_like(), read_started, 2))
+
+    def test_not_clean_when_modified_within_the_racy_window(self):
+        # The same tick of a coarse clock can hide a write made during the read.
+        for offset in (-1.9, 0, 1.9):
+            with self.subTest(offset=offset):
+                self.assertFalse(self.script.is_clean(stat_like(), stat_like(), OLD_NS / 1e9 + offset, 2))
+
+    def test_clean_when_modified_far_in_the_future(self):
+        # Any write would move the time back to now, so nothing can hide.
+        self.assertTrue(self.script.is_clean(stat_like(), stat_like(), OLD_NS / 1e9 - 3600, 2))
+
+    def test_not_clean_when_anything_changed_during_the_read(self):
+        read_started = OLD_NS / 1e9 + 10
+        for change in (
+            {"st_size": 101},
+            {"st_ino": 43},
+            {"st_mtime_ns": OLD_NS + 1},
+            {"st_ctime_ns": OLD_NS + 1},
+            {"st_mode": stat.S_IFREG | 0o600},
+        ):
+            with self.subTest(change=change):
+                self.assertFalse(self.script.is_clean(stat_like(), stat_like(**change), read_started, 2))
+
+
+def file_names_need_not_be_utf8(directory):
+    """False on filesystems that refuse other bytes in names (macOS APFS answers EILSEQ)."""
+    probe = os.path.join(os.fsencode(directory), b"caf\xe9")
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_WRONLY))
+    except OSError as error:
+        if error.errno == errno.EILSEQ:
+            return False
+        raise
+    os.unlink(probe)
+    return True
+
+
+def manifest(root):
+    """Every entry under root (and root itself) with what a restore must reproduce."""
+    entries = {}
+    paths = [root]
+    for folder, folders, files in os.walk(root):
+        paths += [os.path.join(folder, name) for name in folders + files]
+    for path in paths:
+        info = os.lstat(path)
+        kind = stat.S_IFMT(info.st_mode)
+        detail = None
+        if stat.S_ISLNK(info.st_mode):
+            detail = os.readlink(path)
+        elif stat.S_ISREG(info.st_mode):
+            with open(path, "rb") as copied:
+                detail = copied.read()
+        # A symlink's own mode means nothing on Linux and is never set.
+        mode = None if stat.S_ISLNK(info.st_mode) else stat.S_IMODE(info.st_mode)
+        size = info.st_size if stat.S_ISREG(info.st_mode) else None
+        relative = os.path.relpath(path, root)
+        entries[relative] = (kind, mode, info.st_uid, info.st_gid, size, info.st_mtime_ns, detail)
+    return entries
+
+
+def without_specials(entries):
+    return {path: entry for path, entry in entries.items() if entry[0] in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK)}
+
+
+def make_removable(root):
+    """Lets an ordinary user delete what a test left behind, whatever modes it got."""
+    if IS_ROOT:
+        return
+    for folder, _, _ in os.walk(root):
+        os.chmod(folder, 0o700)
+
+
+class SnapshotCase(unittest.TestCase):
+    """A real source folder and backup folder in a temporary directory."""
+
+    def setUp(self):
+        self.script = load_script()
+        self.sleeps = []
+        self.script.time = Patched(time, sleep=self.sleeps.append)
+        self.temporary = tempfile.TemporaryDirectory()
+        base = os.fsencode(self.temporary.name)
+        self.source = os.path.join(base, b"source")
+        self.backup = os.path.join(base, b"backup")
+        self.outside = os.path.join(base, b"outside")
+        for folder in (self.source, self.backup, self.outside):
+            os.mkdir(folder)
+        self.write_at(os.path.join(self.outside, b"secret.txt"), SECRET)
+        self.settings = self.script.parse_settings(enabled_environment(MIN_FREE_MB="1"))
+        self.progress_calls = 0
+
+    def tearDown(self):
+        make_removable(self.temporary.name)
+        self.temporary.cleanup()
+
+    def progress(self):
+        self.progress_calls += 1
+
+    def write_at(self, path, content, mode=0o644):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as created:
+            created.write(content)
+        os.chmod(path, mode)
+        os.utime(path, ns=(OLD_NS, OLD_NS))
+        return path
+
+    def write(self, relative, content=b"data", mode=0o644):
+        return self.write_at(os.path.join(self.source, relative), content, mode)
+
+    def source_path(self, relative):
+        return os.path.join(self.source, relative)
+
+    def partial(self, relative=b""):
+        return os.path.join(self.backup, b".partial", relative)
+
+    def snapshot(self, name, relative=b""):
+        return os.path.join(self.backup, b"snapshots", name.encode(), relative)
+
+    def age(self):
+        """Gives every folder and symlink the old fixture time; files have it already."""
+        for folder, _, files in os.walk(self.source, topdown=False):
+            for name in files:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    os.utime(path, ns=(OLD_NS, OLD_NS), follow_symlinks=False)
+            os.utime(folder, ns=(OLD_NS, OLD_NS))
+
+    def rich_tree(self):
+        self.write(b"app/config.xml", b"<config/>")
+        self.write(b"app/db.sqlite", os.urandom(3 * 1024 * 1024 + 17), 0o600)
+        self.write(b"app/nested/deeper/notes.txt", b"notes", 0o640)
+        self.write(b"app/hard-a", b"shared inode")
+        os.link(self.source_path(b"app/hard-a"), self.source_path(b"app/nested/hard-b"))
+        os.symlink(b"does-not-exist", self.source_path(b"app/link-dangling"))
+        os.symlink(b"/etc/hosts", self.source_path(b"app/link-absolute"))
+        os.symlink(b"../../outside/secret.txt", self.source_path(b"app/link-outside"))
+        os.symlink(b"../outside", self.source_path(b"app/link-outside-folder"))
+        os.mkfifo(self.source_path(b"app/fifo"))
+        self.write(b"app/new\nline", b"newline")
+        self.write(b"app/-rf", b"dash")
+        self.write(b"app/ spaced name ", b"spaces")
+        os.mkdir(self.source_path(b"app/empty"))
+        self.write(b"media/poster.jpg", b"jpeg")
+        self.write(b"top-file.txt", b"top level file")
+        os.symlink(b"app/config.xml", self.source_path(b"top-link"))
+        self.age()
+
+    def build(self, previous=None):
+        source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return self.script.build_snapshot(self.settings, source_fd, backup_fd, previous, self.progress, time.time)
+        finally:
+            os.close(source_fd)
+            os.close(backup_fd)
+
+    def keep(self, name):
+        """Moves the finished tree to where a published snapshot lives."""
+        os.makedirs(os.path.join(self.backup, b"snapshots"), exist_ok=True)
+        os.rename(self.partial(), self.snapshot(name))
+
+    def assert_failed(self, *expected_words):
+        with self.assertRaises(self.script.RunFailed) as raised:
+            self.build()
+        for word in expected_words:
+            self.assertIn(word, str(raised.exception))
+        self.assertFalse(os.path.lexists(self.partial()), "a failed run must remove .partial")
+        return str(raised.exception)
+
+    def assert_matches_source(self, root):
+        self.assertEqual(manifest(root), without_specials(manifest(self.source)))
+
+    def assert_secret_not_copied(self, root):
+        for folder, _, files in os.walk(root):
+            for name in files:
+                path = os.path.join(folder, name)
+                if not os.path.islink(path):
+                    with open(path, "rb") as copied:
+                        self.assertNotIn(SECRET, copied.read(), path)
+
+    def hook(self, **replacements):
+        self.script.os = Patched(os, **replacements)
+
+    def inode(self, path):
+        return os.lstat(path).st_ino
+
+
+class BuildSnapshot(SnapshotCase):
+    REGULAR_FILES = 10
+
+    def test_first_run_copies_everything_exactly(self):
+        self.rich_tree()
+        summary = self.build()
+        self.assert_matches_source(self.partial())
+        self.assertEqual(summary.copied_files, self.REGULAR_FILES)
+        self.assertEqual(summary.linked_files, 0)
+        self.assertEqual(summary.skipped_special, 1)
+        self.assertEqual(summary.unsettled, [])
+        copied = without_specials(manifest(self.source))
+        self.assertEqual(summary.entries, len(copied) - 1)
+        in_app = [path for path in copied if path == b"app" or path.startswith(b"app/")]
+        self.assertEqual(summary.folders["app"]["entries"], len(in_app))
+        self.assertEqual(summary.folders["top-file.txt"], {"entries": 1, "bytes": len(b"top level file")})
+        self.assertGreaterEqual(self.progress_calls, self.REGULAR_FILES)
+
+    def test_second_run_links_every_unchanged_file_to_the_previous_snapshot(self):
+        self.rich_tree()
+        self.build()
+        self.keep("2026-12-01_053000")
+        summary = self.build(previous="2026-12-01_053000")
+        self.assert_matches_source(self.partial())
+        self.assertEqual((summary.copied_files, summary.linked_files), (0, self.REGULAR_FILES))
+        for path, entry in manifest(self.partial()).items():
+            if entry[0] == stat.S_IFREG:
+                with self.subTest(path=path):
+                    previous = self.snapshot("2026-12-01_053000", path)
+                    self.assertEqual(self.inode(self.partial(path)), self.inode(previous))
+
+    def test_source_hardlinks_share_one_inode_in_the_snapshot(self):
+        self.rich_tree()
+        self.build()
+        first, second = self.partial(b"app/hard-a"), self.partial(b"app/nested/hard-b")
+        self.assertEqual(self.inode(first), self.inode(second))
+        self.assertNotEqual(self.inode(first), self.inode(self.source_path(b"app/hard-a")))
+
+    def test_symlinks_are_recreated_verbatim_and_never_followed(self):
+        self.rich_tree()
+        self.build()
+        for name in (b"app/link-dangling", b"app/link-absolute", b"app/link-outside", b"top-link"):
+            with self.subTest(name=name):
+                self.assertTrue(os.path.islink(self.partial(name)))
+                self.assertEqual(os.readlink(self.partial(name)), os.readlink(self.source_path(name)))
+                self.assertEqual(os.lstat(self.partial(name)).st_mtime_ns, OLD_NS)
+        self.assert_secret_not_copied(self.partial())
+
+    def test_special_files_are_skipped_and_counted(self):
+        self.rich_tree()
+        summary = self.build()
+        self.assertFalse(os.path.lexists(self.partial(b"app/fifo")))
+        self.assertEqual(summary.skipped_special, 1)
+
+    def test_names_that_are_not_utf8_are_copied_byte_for_byte(self):
+        if not file_names_need_not_be_utf8(self.source):
+            self.skipTest("this filesystem refuses names that are not UTF-8 (macOS); the container run covers it")
+        self.write(b"caf\xe9/men\xfc", b"bytes")
+        self.age()
+        summary = self.build()
+        self.assert_matches_source(self.partial())
+        self.assertIn(os.fsdecode(b"caf\xe9"), summary.folders)
+
+    def test_changed_mode_is_copied_and_the_previous_snapshot_keeps_its_mode(self):
+        self.rich_tree()
+        self.build()
+        self.keep("2026-12-01_053000")
+        os.chmod(self.source_path(b"app/config.xml"), 0o600)
+        summary = self.build(previous="2026-12-01_053000")
+        previous = self.snapshot("2026-12-01_053000", b"app/config.xml")
+        self.assertEqual(summary.copied_files, 1)
+        self.assertEqual(stat.S_IMODE(os.lstat(previous).st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.partial(b"app/config.xml")).st_mode), 0o600)
+        self.assertNotEqual(self.inode(previous), self.inode(self.partial(b"app/config.xml")))
+
+    def test_changes_during_the_copy_are_redone_without_touching_the_previous_snapshot(self):
+        self.rich_tree()
+        self.write(b"app/zz-late.bin", b"late")
+        self.build()
+        self.keep("2026-12-01_053000")
+        previous_config = manifest(self.snapshot("2026-12-01_053000"))[b"app/config.xml"]
+        # app/zz-late.bin is copied after app/config.xml has been linked. While
+        # it is read, both change, the linked one in content and mode.
+        self.write(b"app/zz-late.bin", b"late, edited")
+        late = os.lstat(self.source_path(b"app/zz-late.bin")).st_ino
+        changes = []
+
+        def read(fd, size):
+            if os.fstat(fd).st_ino == late and not changes:
+                changes.append(fd)
+                self.write(b"app/config.xml", b"<config changed='yes'/>", 0o600)
+                self.write(b"app/zz-late.bin", b"late, edited twice")
+            return os.read(fd, size)
+
+        self.hook(read=read)
+        summary = self.build(previous="2026-12-01_053000")
+        self.assertTrue(changes)
+        self.assertEqual(manifest(self.snapshot("2026-12-01_053000"))[b"app/config.xml"], previous_config)
+        with open(self.partial(b"app/config.xml"), "rb") as config:
+            self.assertEqual(config.read(), b"<config changed='yes'/>")
+        self.assertEqual(stat.S_IMODE(os.lstat(self.partial(b"app/config.xml")).st_mode), 0o600)
+        with open(self.partial(b"app/zz-late.bin"), "rb") as late_copy:
+            self.assertEqual(late_copy.read(), b"late, edited twice")
+        self.assertEqual(summary.unsettled, [])
+
+    def test_folder_swapped_for_a_symlink_before_descent_is_not_followed(self):
+        self.rich_tree()
+        self.write(b"app/swapped/inside.txt", b"inside")
+        self.age()
+        app = os.lstat(self.source_path(b"app")).st_ino
+        swapped = []
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            if path == b"swapped" and flags & os.O_DIRECTORY and not swapped and os.fstat(dir_fd).st_ino == app:
+                swapped.append(path)
+                os.rename(self.source_path(b"app/swapped"), self.source_path(b"app/moved-away"))
+                os.symlink(self.outside, self.source_path(b"app/swapped"))
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        self.build()
+        self.assertTrue(swapped)
+        self.assertTrue(os.path.islink(self.partial(b"app/swapped")))
+        self.assertEqual(os.readlink(self.partial(b"app/swapped")), self.outside)
+        self.assert_secret_not_copied(self.partial())
+
+    def test_file_that_vanishes_mid_walk_is_left_out(self):
+        self.rich_tree()
+        self.write(b"app/vanishing.txt", b"gone soon")
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            if path == b"vanishing.txt" and not flags & (os.O_DIRECTORY | os.O_WRONLY):
+                os.unlink(self.source_path(b"app/vanishing.txt"))
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        summary = self.build()
+        self.assertFalse(os.path.lexists(self.partial(b"app/vanishing.txt")))
+        self.assertEqual(summary.unsettled, [])
+
+    def test_read_refused_fails_the_run(self):
+        self.rich_tree()
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            if path == b"config.xml" and not flags & (os.O_DIRECTORY | os.O_WRONLY):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        message = self.assert_failed("app/config.xml", "EACCES")
+        self.assertIn("capabilities", message)
+
+    def test_file_that_changes_on_every_read_leaves_its_folder_unsettled(self):
+        self.rich_tree()
+        busy = self.write(b"app/busy.log", b"line\n")
+        opened = []
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            fd = os.open(path, flags, mode, dir_fd=dir_fd)
+            if path == b"busy.log" and not flags & (os.O_DIRECTORY | os.O_WRONLY):
+                opened.append(fd)
+            return fd
+
+        def read(fd, size):
+            if opened and opened[-1] == fd:
+                opened.append(None)  # once per open
+                with open(busy, "ab") as log_file:
+                    log_file.write(b"line\n")
+                os.utime(busy, ns=(OLD_NS, OLD_NS + len(opened) * 1_000_000_000))
+            return os.read(fd, size)
+
+        self.hook(open=open_hook, read=read)
+        summary = self.build()
+        copies = len([fd for fd in opened if fd is not None])
+        self.assertEqual(copies, 1 + self.settings.settle_passes)
+        self.assertEqual(summary.unsettled, ["app"])
+        # Five growing waits for app, then one each for media, top-file.txt and
+        # top-link, which settle on their first walk.
+        self.assertEqual(self.sleeps, [1, 2, 4, 8, 8, 1, 1, 1])
+        self.assertTrue(os.path.exists(self.partial(b"app/busy.log")))
+
+    def test_verify_fails_the_run_when_the_copy_was_altered(self):
+        self.rich_tree()
+        verify = self.script.verify_snapshot
+
+        def altered_then_verified(root, partial_fd):
+            os.chmod(self.partial(b"app/config.xml"), 0o666)
+            return verify(root, partial_fd)
+
+        self.script.verify_snapshot = altered_then_verified
+        self.assert_failed("app/config.xml", "mode")
+
+    def test_free_space_under_the_floor_fails_the_run(self):
+        self.rich_tree()
+        self.hook(fstatvfs=lambda fd: types.SimpleNamespace(f_bavail=10, f_frsize=4096))
+        self.assert_failed("MIN_FREE_MB")
+
+    def test_summary_survives_json_with_names_that_are_not_utf8(self):
+        summary = self.script.RunSummary(
+            entries=3,
+            bytes=10,
+            copied_files=1,
+            linked_files=1,
+            skipped_special=0,
+            folders={os.fsdecode(b"caf\xe9"): {"entries": 3, "bytes": 10}},
+            unsettled=[os.fsdecode(b"caf\xe9")],
+            started=1.5,
+            seconds=2.5,
+        )
+        self.assertEqual(self.script.RunSummary.from_json(summary.to_json()), summary)
+
+
+@unittest.skipUnless(IS_ROOT, NEEDS_ROOT)
+class BuildSnapshotAsRoot(SnapshotCase):
+    """Owners, groups and set-id bits, which only root can set up and keep."""
+
+    def owned(self, relative, content=b"data", mode=0o644):
+        path = self.write(relative, content, mode)
+        os.chown(path, OTHER_UID, OTHER_GID)
+        # chown clears set-id bits, so the mode goes on afterwards.
+        os.chmod(path, mode)
+        os.utime(path, ns=(OLD_NS, OLD_NS))
+        return path
+
+    def other_users_tree(self):
+        self.owned(b"app/setuid", b"#!/bin/sh\n", 0o4755)
+        self.owned(b"app/setgid", b"#!/bin/sh\n", 0o2755)
+        self.owned(b"app/locked", b"nobody may read this", 0o000)
+        self.owned(b"app/private/key", b"key", 0o600)
+        os.symlink(b"setuid", self.source_path(b"app/link"))
+        os.mkdir(self.source_path(b"app/sticky"))
+        for relative, mode in ((b"app/private", 0o700), (b"app/sticky", 0o1777), (b"app", 0o750)):
+            os.chown(self.source_path(relative), OTHER_UID, OTHER_GID)
+            os.chmod(self.source_path(relative), mode)
+        os.chown(self.source_path(b"app/link"), OTHER_UID, OTHER_GID, follow_symlinks=False)
+        self.age()
+
+    def test_owners_groups_modes_and_set_id_bits_are_kept(self):
+        self.other_users_tree()
+        self.build()
+        self.assert_matches_source(self.partial())
+
+    def test_second_run_links_files_that_belong_to_other_users(self):
+        # Linux only lets the owner hardlink a file unless the caller has FOWNER.
+        self.other_users_tree()
+        self.build()
+        self.keep("2026-12-01_053000")
+        summary = self.build(previous="2026-12-01_053000")
+        self.assertEqual(summary.copied_files, 0)
+        self.assertEqual(
+            self.inode(self.partial(b"app/private/key")),
+            self.inode(self.snapshot("2026-12-01_053000", b"app/private/key")),
+        )
+        self.assert_matches_source(self.partial())
 
 
 class Idle(unittest.TestCase):
