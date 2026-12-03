@@ -1001,6 +1001,12 @@ services:
             return scheduled
 
 
+        def next_scheduled(moment: float, hour: int, minute: int) -> float:
+            """The first moment after this one when the local clock reads hour:minute."""
+            day = time.localtime(last_scheduled(moment, hour, minute))
+            return local_time(day.tm_year, day.tm_mon, day.tm_mday + 1, hour, minute)
+
+
         def is_due(now: float, names: list[str], settings: Settings) -> bool:
             if not names:
                 return True
@@ -2141,9 +2147,9 @@ services:
             return judge_shrink(settings, state, previous, read_summary(backup_fd, previous), new, now)
 
 
-        def state_after_publish(state: State, new: RunSummary) -> State:
+        def state_after_publish(state: State, unsettled: list[str]) -> State:
             """A published run clears the failure and the run marker, and updates the unsettled streaks."""
-            streaks = {folder: state.unsettled_streaks.get(folder, 0) + 1 for folder in new.unsettled}
+            streaks = {folder: state.unsettled_streaks.get(folder, 0) + 1 for folder in unsettled}
             return dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0, run_started=0.0)
 
 
@@ -2185,17 +2191,37 @@ services:
                 folders = ", ".join(shown((os.fsencode(folder),)) for folder in summary.unsettled)
                 log(f"UNSETTLED: these kept changing throughout the copy and may not be consistent: {folders}")
             # Saved before pruning: from here on, a kill is not a failed run.
-            keeper.save(state_after_publish(keeper.current, summary), f"after publishing {name}")
+            keeper.save(state_after_publish(keeper.current, summary.unsettled), f"after publishing {name}")
             try:
                 prune(backup_fd, keeper.current, settings, progress)
             except OSError as error:
                 raise failure(f"after publishing {name}, pruning old snapshots", error) from error
 
 
-        def record_failure(settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED") -> State:
+        def next_attempt_at(settings: Settings, backup_fd: int, failed_at: float) -> float:
+            """When the loop tries again after a failure: RETRY_SECONDS later, unless a
+            snapshot was published since the last scheduled time, in which case nothing
+            is due before the next one."""
+            retry = failed_at + settings.retry_seconds
+            try:
+                names = list_snapshots(backup_fd)
+            except OSError:
+                # Only for the log line; the next poll reports the unreadable folder.
+                return retry
+            if not names:
+                return retry
+            return max(retry, next_scheduled(snapshot_time(names[-1]), settings.hour, settings.minute))
+
+
+        def record_failure(
+            settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED", save: bool = True
+        ) -> State:
             failed_at = time.time()
-            log(f"{label}: {reason}. Next attempt at {local_clock(failed_at + settings.retry_seconds)}")
+            next_attempt = next_attempt_at(settings, keeper.backup_fd, failed_at)
+            log(f"{label}: {reason}. Next attempt at {local_clock(next_attempt)}")
             state = dataclasses.replace(keeper.current, last_failure=reason, last_failure_at=failed_at, run_started=0.0)
+            if not save:
+                return state
             try:
                 keeper.save(state, "to record the failure")
             except RunFailed as error:
@@ -2203,15 +2229,68 @@ services:
             return state
 
 
-        def record_interrupted_run(settings: Settings, state: State, backup_fd: int) -> State:
-            """Counts a run that state.json says started but never finished as a failed run."""
+        def published_by(state: State, backup_fd: int) -> str | None:
+            """The snapshot the marked run published, if it got that far: the newest one,
+            named at or after the run started (names have whole seconds)."""
+            names = list_snapshots(backup_fd)
+            if names and snapshot_time(names[-1]) >= int(state.run_started):
+                return names[-1]
+            return None
+
+
+        def complete_published_run(keeper: StateKeeper, backup_fd: int, name: str) -> None:
+            """Does what a run that published was stopped before doing: clear the marker and
+            the failure, and count its unsettled folders. Pruning waits for the next run."""
+            summary = read_summary(backup_fd, name)
+            unsettled = summary.unsettled if summary else []
+            keeper.save(state_after_publish(keeper.current, unsettled), f"after the run that published {name}")
+
+
+        def end_stopped_run(keeper: StateKeeper, backup_fd: int) -> None:
+            """A clean stop (SIGTERM, as in a redeploy) part-way through a run is not a failure.
+
+            The marker is cleared through the keeper, so a hold saved before publishing
+            stays; if the run had already published, its bookkeeping is done instead.
+            """
+            if not keeper.current.run_started:
+                return
+            try:
+                name = published_by(keeper.current, backup_fd)
+                if name is None:
+                    keeper.save(dataclasses.replace(keeper.current, run_started=0.0), "after the stop")
+                else:
+                    complete_published_run(keeper, backup_fd, name)
+            except (OSError, RunFailed) as error:
+                log(f"STATE: {error}. The stopped run counts as interrupted at the next start")
+
+
+        def settle_unfinished_run(settings: Settings, state: State, backup_fd: int) -> tuple[State, bool]:
+            """Accounts at start for a run that state.json says started but never finished.
+
+            Returns the state and whether the run counts as failed. One that published
+            did its job and only its bookkeeping is done now. Otherwise the process was
+            killed during it (an out-of-memory kill leaves no other trace) and it counts
+            as failed, so a restart does not copy, die and retry for ever while healthy.
+            """
+            keeper = StateKeeper(backup_fd, state)
+            try:
+                name = published_by(state, backup_fd)
+                if name is not None:
+                    log(
+                        f"COMPLETED: the run that started at {local_clock(state.run_started)} published snapshots/"
+                        f"{name} before it was stopped; only its bookkeeping is done now"
+                    )
+                    complete_published_run(keeper, backup_fd, name)
+                    return keeper.current, False
+            except (OSError, RunFailed) as error:
+                log(f"STATE: the unfinished run could not be looked at ({error}); it counts as interrupted")
             reason = (
                 f"the run that started at {local_clock(state.run_started)} never finished: the container was "
-                "stopped or killed during it, or ran out of memory. If this repeats, raise mem_limit for "
-                "config-backup in docker-compose.yaml"
+                "killed during it or ran out of memory. If this repeats, raise mem_limit for config-backup in "
+                "docker-compose.yaml"
             )
             # Not a FAILED line: that word reports how a run ended, and none ran here.
-            return record_failure(settings, StateKeeper(backup_fd, state), reason, "INTERRUPTED")
+            return record_failure(settings, keeper, reason, "INTERRUPTED"), True
 
 
         def run_once(
@@ -2226,6 +2305,9 @@ services:
             progress = run_progress(settings, deadline, healthy)
             try:
                 take_snapshot(settings, keeper, source_fd, backup_fd, progress)
+            except Stopped:
+                end_stopped_run(keeper, backup_fd)
+                raise
             except RunFailed as failed:
                 reason = str(failed)
             except Exception as error:  # noqa: BLE001 - a bug, see below
@@ -2273,8 +2355,9 @@ services:
                 # Waits use the monotonic clock, so a time sync cannot skip or stretch them.
                 self.next_attempt = time.monotonic() + settings.startup_delay_seconds
                 if self.state.run_started:
-                    self.state = record_interrupted_run(settings, self.state, backup_fd)
-                    self.next_attempt = time.monotonic() + settings.retry_seconds
+                    self.state, failed = settle_unfinished_run(settings, self.state, backup_fd)
+                    if failed:
+                        self.next_attempt = time.monotonic() + settings.retry_seconds
 
             def poll(self) -> None:
                 now = time.time()

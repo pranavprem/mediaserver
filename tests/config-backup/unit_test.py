@@ -1415,6 +1415,59 @@ class RunOnce(RunCase):
         self.assertEqual(self.state.last_failure, "")
         self.assertEqual(self.snapshots(), [self.script.snapshot_name(local(self.START) + 3600)])
 
+    def test_a_hold_saved_before_publishing_survives_a_stop(self):
+        self.first_night_then_shrink()
+
+        def stopped(*args):
+            raise self.script.Stopped("SIGTERM")
+
+        self.script.publish = stopped
+        with self.assertRaises(self.script.Stopped):
+            self.run_once()
+        saved = self.at_backup(self.script.load_state)
+        self.assertIn(self.name(), saved.holds)
+        self.assertGreater(saved.whole_tree_shrink_until, self.clock())
+        self.assertEqual(saved.run_started, 0)
+        self.assertEqual(self.snapshots(), [self.name()])
+
+    def test_a_stop_just_after_publishing_still_records_the_success(self):
+        self.rich_tree()
+        self.state = dataclasses.replace(self.state, last_failure="an earlier attempt failed")
+
+        def stopped(*args):
+            raise self.script.Stopped("SIGTERM")
+
+        self.script.describe = stopped  # the first thing after the rename
+        with self.assertRaises(self.script.Stopped):
+            self.run_once()
+        saved = self.at_backup(self.script.load_state)
+        self.assertEqual(self.snapshots(), [self.name()])
+        self.assertEqual((saved.run_started, saved.last_failure), (0, ""))
+
+    def test_after_a_failure_before_publishing_the_next_attempt_is_an_hour_later(self):
+        self.run_once()  # the source is empty
+        expected = self.script.local_clock(self.clock() + 3600)
+        self.assertTrue(self.lines("FAILED")[0].endswith(f"Next attempt at {expected}"), self.lines("FAILED")[0])
+
+    def test_after_a_failure_once_published_the_next_attempt_is_the_next_scheduled_time(self):
+        # Nothing is due again until the next scheduled time, so the line must say so.
+        self.settings = self.script.parse_settings(
+            enabled_environment(MIN_FREE_MB="1", KEEP_DAILY="1", KEEP_WEEKLY="1")
+        )
+        self.rich_tree()
+        self.run_once()
+        self.clock.advance(86400)
+
+        def unwritable(*args):
+            raise OSError(errno.EIO, "Input/output error")
+
+        self.script.remove_tree = unwritable
+        self.run_once()
+        failed = self.lines("FAILED")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("pruning", failed[0])
+        self.assertTrue(failed[0].endswith(f"Next attempt at {self.script.local_clock(local(self.START) + 2 * 86400)}"))
+
     def test_a_bug_is_recorded_as_a_failure_instead_of_escaping(self):
         self.rich_tree()
 
@@ -1699,9 +1752,40 @@ class Loop(RunCase):
         self.cut_short_then_restart(Killed)
         self.assert_counted_as_failed_then_retried()
 
-    def test_a_run_stopped_part_way_counts_as_failed_and_the_retry_cleans_up(self):
+    def test_a_run_stopped_part_way_is_not_a_failure_and_waits_only_the_startup_delay(self):
+        # SIGTERM, as in a routine redeploy.
         self.cut_short_then_restart(self.script.Stopped)
-        self.assert_counted_as_failed_then_retried()
+        self.assertEqual(self.lines("INTERRUPTED"), [])
+        self.assertEqual(self.service.state.last_failure, "")
+        self.assertEqual(self.at_backup(self.script.load_state).run_started, 0)
+        self.poll(after=899)
+        self.assertEqual(self.snapshots(), [])
+        self.poll(after=1)
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertFalse(os.path.lexists(self.partial()))
+
+    def test_a_kill_after_publishing_is_not_a_failed_run(self):
+        # Killed between the rename and the state save after it: the run did its job.
+        self.service.state = dataclasses.replace(self.service.state, last_failure="an earlier attempt failed")
+        publish = self.script.publish
+
+        def publish_then_die(*args):
+            publish(*args)
+            raise Killed
+
+        self.script.publish = publish_then_die
+        with self.assertRaises(Killed):
+            self.poll(after=900)
+        self.script.publish = publish
+        self.assertEqual(self.at_backup(self.script.load_state).run_started, self.clock())
+        self.restart()
+        self.assertEqual(self.lines("INTERRUPTED"), [])
+        self.assertEqual(len(self.lines("COMPLETED")), 1)
+        self.assertIn(self.snapshots()[0], self.lines("COMPLETED")[0])
+        saved = self.at_backup(self.script.load_state)
+        self.assertEqual((saved.run_started, saved.last_failure), (0, ""))
+        self.poll()
+        self.assertGreater(self.deadline_value(), self.clock(), "healthy")
 
     def test_a_kill_while_pruning_is_not_a_failed_run(self):
         self.settings = self.script.parse_settings(
