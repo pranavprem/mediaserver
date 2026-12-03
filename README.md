@@ -575,17 +575,17 @@ Then add a scrape job to `prometheus.yml` targeting that container.
 
 ### Turning it on
 
-Set `CONFIG_BACKUP_ROOT` in the stack environment (Portainer, or `.env`) to an **absolute** path on a **different disk** from `CONFIG_ROOT`, for example `/path/to/config-snapshots`, and redeploy. Docker creates the folder if it is missing. Optionally set `CONFIG_BACKUP_TIME` (local `HH:MM`, default `05:30`).
+Set `CONFIG_BACKUP_ROOT` in the stack environment (Portainer, or `.env`) to an **absolute** path of a **new, empty folder** on a **different disk** from `CONFIG_ROOT`, used for nothing else, for example `/path/to/config-snapshots`, and redeploy. Docker creates the folder if it is missing. The service makes it root-only (owner root, mode 0700). If the folder holds anything the service did not make, every run is refused, the container is unhealthy, and nothing at all is written there. Optionally set `CONFIG_BACKUP_TIME` (local `HH:MM`, default `05:30`).
 
 - Left empty (the default), the container idles: it logs `DISABLED`, reports healthy and copies nothing. It is still a root container with read access to `CONFIG_ROOT` and no network, plus an empty named volume `config-backup`.
 - A bare word such as `backups` makes Compose reject the whole stack. A relative path such as `./backups` would land inside the deploy's checkout, so the service refuses it and stays unhealthy with a `SETTINGS` line.
 - The backup disk needs a Linux filesystem such as ext4 or btrfs, which keeps owners, modes and times. Each run checks its copy and fails if any of them got lost.
-- Do not put `CONFIG_BACKUP_ROOT` inside the config folder (it is left out of the copy, with a log line; the config folder itself fails every run), inside a folder another container mounts (that container could change the snapshots), or on a network share (owners, modes and hardlinks may not survive).
+- Do not put `CONFIG_BACKUP_ROOT` inside the config folder (it is left out of the copy, with a log line; the config folder itself, or a folder above it, is refused), inside a folder another container mounts (that container could change the snapshots), or on a network share (owners, modes and hardlinks may not survive).
 - After changing the stack environment, check the first log line. If the variable ever drops out of the environment, the container goes back to `DISABLED` and **healthy**, and nothing tells you.
 
 ### When it runs
 
-A snapshot is due once `CONFIG_BACKUP_TIME` has passed and no snapshot has been taken since. The default 05:30 is after Watchtower's 04:00 updates and the usual nightly maintenance of the apps. After any start of the container (a redeploy restarts every app at once) a due snapshot waits 15 minutes. A failed run is tried again every hour until one succeeds; a run still going after 6 hours is stopped and counts as failed. A run that never finished, because the container was killed during it or ran out of memory, counts as failed at the next start (an `INTERRUPTED` line). If the clock is ever set back behind the newest snapshot, nothing runs until it catches up; if instead that snapshot was named while the clock ran ahead, move its folder out of `snapshots/` (needs root).
+A snapshot is due once `CONFIG_BACKUP_TIME` has passed and no snapshot has been taken since. The default 05:30 is after Watchtower's 04:00 updates and the usual nightly maintenance of the apps. After any start of the container (a redeploy restarts every app at once) a due snapshot waits 15 minutes. A run that fails before publishing its snapshot is tried again every hour until one succeeds; one that fails after publishing (while pruning, say) has its snapshot, so nothing runs again before the next scheduled time, and the log's "Next attempt at" says when. A run still going after 6 hours is stopped and counts as failed. A run cut short by a kill or by running out of memory counts as failed at the next start (an `INTERRUPTED` line), unless it had already published, in which case a `COMPLETED` line finishes its bookkeeping. A clean stop (a redeploy, `docker stop`) is not a failure: the next start just waits the 15 minutes. If the clock is ever set back behind the newest snapshot, nothing runs until it catches up; if instead that snapshot was named while the clock ran ahead, move its folder out of `snapshots/` (needs root).
 
 ### Where the versions live
 
@@ -597,7 +597,7 @@ A snapshot is due once `CONFIG_BACKUP_TIME` has passed and no snapshot has been 
   .partial/  .trash/                a run in progress, and trees being deleted
 ```
 
-Each snapshot is a plain folder tree with every owner, group, mode, time, symlink and hardlink of the original, so a restore is a plain `cp -a`. Because the folder is root only, reading a snapshot needs root. Retention keeps the newest 7 snapshots plus the newest one of each of the last 4 ISO weeks. Only the rename of `.partial` to its dated name makes a snapshot exist, and a delete moves a tree to `.trash` first, so a container killed at any moment never leaves a half-made or half-deleted snapshot under a dated name.
+Each snapshot is a plain folder tree with every owner, group, mode, time and symlink of the original, and its hardlinks (with one exception under known limits), so a restore is a plain `cp -a`. Because the folder is root only, reading a snapshot needs root. Retention keeps the newest 7 snapshots plus the newest one of each of the last 4 ISO weeks. Only the rename of `.partial` to its dated name makes a snapshot exist, and a delete moves a tree to `.trash` first, so a container killed at any moment never leaves a half-made or half-deleted snapshot under a dated name.
 
 **Shrink protection.** If a night's copy has lost more than half of the entries or bytes of the previous one, as a whole or in a top-level folder (counted from 50 entries, and from 10 MiB for its size, `SHRINK_MIN_BYTES`), the previous snapshot is held for 30 days, so retention cannot rotate the last good copy away. If the whole folder shrank, the container is also unhealthy for 7 days and the log names the snapshot with the last full copy. Both release on their own; a deliberate big clean-up costs a month of one extra snapshot and, for the whole folder, a week of unhealthy.
 
@@ -607,7 +607,9 @@ Each snapshot is a plain folder tree with every owner, group, mode, time, symlin
 |-------|---------|
 | healthy, log says `ENABLED` | The newest snapshot is under 36 hours old and nothing below applies |
 | healthy, log says `DISABLED` | `CONFIG_BACKUP_ROOT` is empty: **no backup is being taken** |
-| unhealthy | An `UNHEALTHY:` log line gives the cause and what to do: no snapshot for 36 hours; the last run failed (disk full, read-only, I/O error, verification); the backup folder is on the same filesystem as the config folder; a folder kept changing throughout the copy three nights in a row; the whole folder shrank; the clock is behind; a run stopped making progress; the previous run never finished (killed, or out of memory: raise `mem_limit` if it repeats); or an invalid setting |
+| unhealthy, with an `UNHEALTHY:` line | That line gives the cause and what to do: no snapshot for 36 hours; the last run failed (disk full, read-only, I/O error, verification, a backup folder that holds anything else); the backup folder is on the same filesystem as the config folder; a folder kept changing throughout the copy three nights in a row; the whole folder shrank; the clock is behind; or the previous run never finished (killed, or out of memory: raise `mem_limit` if it repeats) |
+| unhealthy, last line `SETTINGS:` | A setting is invalid (for example a relative `CONFIG_BACKUP_ROOT`); the line says which and how to fix it |
+| unhealthy, last line `STARTED:`, no `UNHEALTHY:` line | A run is stuck, usually in a disk operation that does not return. Check both disks, then restart the container; the run is tried again |
 | exited | Docker could not mount `CONFIG_ROOT` (for example the disk or the folder a link points to is missing). **No backup is being taken**; treat it like unhealthy |
 
 Nothing sends a notification; the state shows in Portainer and `docker ps`, the reason in the container's log (Dozzle).
@@ -621,10 +623,11 @@ A folder that never goes quiet (up to five walks) is kept anyway and named `UNSE
 ### Known limits
 
 - Between nights, a file whose size, modification time, mode, owner and group are all unchanged is linked to the previous copy without being read, so a change that keeps size and modification time is not picked up.
-- If the backup disk is not mounted, Docker creates `CONFIG_BACKUP_ROOT` on whatever lies underneath, possibly the system disk. Runs stop when free space there drops under 2 GB (`MIN_FREE_MB`); the same-filesystem check only catches it when that is also where `CONFIG_ROOT` lives. The check proves a different filesystem, not a different physical disk.
+- If the backup disk is not mounted, Docker creates `CONFIG_BACKUP_ROOT` on whatever lies underneath, possibly the system disk. Runs stop when free space there drops under 2 GB (`MIN_FREE_MB`); the same-filesystem check only catches it when that is also where `CONFIG_ROOT` lives. The check proves a different filesystem, not a different physical disk: on btrfs, two subvolumes of one filesystem look like different filesystems to it.
 - Fifos, sockets and device files are skipped (and counted), as are extended attributes and ACLs. Sparse files are copied in full.
-- Folders nested more than 1000 levels deep make the run fail, with a log line naming the top-level folder they are in.
-- A run keeps about half a kilobyte of memory per entry in the config folder, so the 512 MB `mem_limit` covers somewhat under a million entries.
+- Folders nested more than 1000 levels deep make the run fail, with a log line naming the top-level folder they are in. The walk holds three open files per level, so a host whose open-file limit for containers is low fails sooner, with a `FAILED:` line that names the folder and says "Too many open files (EMFILE)".
+- A file hardlinked between two different top-level folders that changes after the first of them was copied is stored as two files, each as it was when its folder was copied; a `SPLIT` line says so. The next quiet night joins them again.
+- A run keeps about half a kilobyte of memory per entry in the config folder, so the 512 MB `mem_limit` covers about 750,000 entries.
 - The snapshots are unencrypted and stay on the same machine; they do not replace an off-site backup.
 - Disabled and exited both mean no protection, and neither notifies.
 
@@ -655,7 +658,7 @@ rm /path/to/new-config/.config-backup.json
 
 If that last step is forgotten, the next runs leave the file out and log that it can be deleted.
 
-**Tests.** `tests/config-backup/unit_test.py` loads the script straight out of `docker-compose.yaml` and covers the schedule, the copy rules, publishing, retention, holds, state and health against real temporary folders. As an ordinary user it skips the cases that need root; its header shows how to run all of them as root in a container with the service's own flags. `tests/config-backup/run.sh` starts the service exactly as defined here, alone, against throwaway Docker volumes, and tries to break it: writers during the copy, kills at each step, a folder swapped for a symlink, a wiped or emptied config folder, a busy folder, a full disk, a stalled run, bad settings. It judges every copy with its own manifests and checksums, needs only Docker, and takes about ten minutes.
+**Tests.** `tests/config-backup/unit_test.py` loads the script straight out of `docker-compose.yaml` and covers the schedule, the copy rules, publishing, retention, holds, state and health against real temporary folders. As an ordinary user it skips the cases that need root; its header shows how to run all of them as root in a container with the service's own flags. `tests/config-backup/run.sh` starts the service exactly as defined here, alone, against throwaway Docker volumes, and tries to break it: writers during the copy, kills at each step, a folder swapped for a symlink, a wiped or emptied config folder, a busy folder, a full disk, a stalled run, bad settings, a backup folder that is not its own. It judges every copy with its own manifests and checksums, needs only Docker, and takes about ten minutes.
 
 ---
 
