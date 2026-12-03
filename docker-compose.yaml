@@ -663,6 +663,7 @@ services:
     command:
       - |
         import dataclasses
+        import datetime
         import errno
         import json
         import os
@@ -676,6 +677,10 @@ services:
         NAME_FORMAT = "%Y-%m-%d_%H%M%S"
         PARTIAL = b".partial"
         SNAPSHOTS = b"snapshots"
+        TRASH = b".trash"
+        STATE_FILE = b"state.json"
+        # Inside each snapshot, beside the top-level folders it describes.
+        SUMMARY_FILE = b".config-backup.json"
         # Every copy is written under a random name and renamed into place, so no
         # name in a snapshot tree is ever opened for writing.
         TEMPORARY_PREFIX = b".config-backup-"
@@ -805,6 +810,60 @@ services:
             @classmethod
             def from_json(cls, text: str) -> "RunSummary":
                 return cls(**json.loads(text))
+
+
+        @dataclasses.dataclass(frozen=True)
+        class ShrinkFindings:
+            # Top-level folders that lost more than SHRINK_PERCENT of their entries or bytes.
+            folders: list[str]
+            whole_tree: bool
+
+
+        @dataclasses.dataclass(frozen=True)
+        class State:
+            """What the service remembers between runs and restarts, kept in state.json.
+
+            Advisory: losing it loses holds and streaks, never a snapshot.
+            """
+
+            # Snapshot name: the time until which prune must keep it.
+            holds: dict[str, float] = dataclasses.field(default_factory=dict)
+            # Top-level folder: how many runs in a row it did not settle.
+            unsettled_streaks: dict[str, int] = dataclasses.field(default_factory=dict)
+            # After a whole-tree shrink: unhealthy until then, naming the snapshot
+            # that holds the last full copy.
+            whole_tree_shrink_until: float = 0.0
+            last_full_snapshot: str = ""
+            # Why the last run failed; cleared by the next run that succeeds.
+            last_failure: str = ""
+            last_failure_at: float = 0.0
+
+            def to_json(self) -> str:
+                return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
+
+            @classmethod
+            def from_json(cls, text: str) -> "State":
+                state = cls(**json.loads(text))
+                if not state.well_formed():
+                    raise ValueError("a field has the wrong type")
+                return state
+
+            def well_formed(self) -> bool:
+                numbers = (int, float)
+                return (
+                    mapping_of(self.holds, numbers)
+                    and mapping_of(self.unsettled_streaks, int)
+                    and isinstance(self.whole_tree_shrink_until, numbers)
+                    and isinstance(self.last_full_snapshot, str)
+                    and isinstance(self.last_failure, str)
+                    and isinstance(self.last_failure_at, numbers)
+                )
+
+
+        def mapping_of(value: object, kinds: type | tuple[type, ...]) -> bool:
+            return isinstance(value, dict) and all(
+                isinstance(key, str) and isinstance(item, kinds) for key, item in value.items()
+            )
 
 
         def log(message: str) -> None:
@@ -1016,6 +1075,27 @@ services:
             return file_fd
 
 
+        def open_path(root_fd: int, path: tuple[bytes, ...]) -> int:
+            """A new handle on a folder below root_fd, one name at a time and never through a symlink."""
+            folder_fd = os.dup(root_fd)
+            for name in path:
+                try:
+                    child = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                finally:
+                    os.close(folder_fd)
+                folder_fd = child
+            return folder_fd
+
+
+        def ensure_folder(parent_fd: int, name: bytes) -> int:
+            """A handle on a folder of this service's own, created (root only, 0700) if missing."""
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass  # created by an earlier run
+            return os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+
+
         def temporary_name() -> bytes:
             return TEMPORARY_PREFIX + os.urandom(8).hex().encode()
 
@@ -1205,14 +1285,6 @@ services:
                         return None
                 return entry
 
-            def open_copy_folder(self, path: tuple[bytes, ...]) -> int:
-                folder_fd = os.dup(self.partial_fd)
-                for name in path:
-                    child = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
-                    os.close(folder_fd)
-                    folder_fd = child
-                return folder_fd
-
             def copy_symlink(self, folder: Entry, name: bytes, current: os.stat_result, source_fd: int, target_fd: int) -> None:
                 try:
                     link_target = os.readlink(name, dir_fd=source_fd)
@@ -1261,7 +1333,7 @@ services:
                 if self.lookup(other_path) is not other or not other.clean or not unchanged(other.source, current):
                     return False
                 temporary = temporary_name()
-                parent_fd = self.open_copy_folder(other_path[:-1])
+                parent_fd = open_path(self.partial_fd, other_path[:-1])
                 try:
                     if not try_link(other_path[-1], parent_fd, temporary, target_fd):
                         return False
@@ -1533,6 +1605,185 @@ services:
                 discard_partial(backup_fd, failed)
                 raise
             return summarize(root, unsettled, started, now() - started)
+
+
+        def list_snapshots(backup_fd: int) -> list[str]:
+            """Published snapshots, oldest first: the folders under snapshots/ whose name parses.
+
+            These names are the only record of what exists; nothing else is consulted.
+            """
+            snapshots_fd = open_folder(SNAPSHOTS, backup_fd)
+            if snapshots_fd is None:
+                return []
+            try:
+                names = [name for name in os.listdir(snapshots_fd) if snapshot_time(name) is not None]
+                return sorted(name for name in names if is_folder_at(os.fsencode(name), snapshots_fd))
+            finally:
+                os.close(snapshots_fd)
+
+
+        def is_folder_at(name: bytes, parent_fd: int) -> bool:
+            info = lstat_at(name, parent_fd)
+            return info is not None and is_folder(info)
+
+
+        def write_summary(partial_fd: int, summary: RunSummary) -> None:
+            times = os.fstat(partial_fd)
+            # O_EXCL: a source entry with this name fails the run instead of being overwritten.
+            summary_fd = os.open(SUMMARY_FILE, CREATE_FLAGS, 0o600, dir_fd=partial_fd)
+            try:
+                write_all(summary_fd, summary.to_json().encode())
+            finally:
+                os.close(summary_fd)
+            # Adding the file changed the root's times; put the source folder's back.
+            os.utime(partial_fd, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+        def publish(backup_fd: int, name: str, summary: RunSummary) -> None:
+            """Renames .partial to snapshots/<name>: the one step that makes a snapshot exist.
+
+            The summary goes inside the tree first, so it never exists without its
+            snapshot. os.sync() puts every copied file on disk before the rename, so a
+            power cut cannot leave a published snapshot with data still in memory.
+            A folder that already has the name is never replaced: rename refuses one
+            that is not empty.
+            """
+            try:
+                partial_fd = os.open(PARTIAL, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    write_summary(partial_fd, summary)
+                finally:
+                    os.close(partial_fd)
+                os.sync()
+                snapshots_fd = ensure_folder(backup_fd, SNAPSHOTS)
+                try:
+                    os.rename(PARTIAL, name.encode(), src_dir_fd=backup_fd, dst_dir_fd=snapshots_fd)
+                    os.fsync(snapshots_fd)
+                finally:
+                    os.close(snapshots_fd)
+            except OSError as error:
+                raise failure("publishing", (SNAPSHOTS, name.encode()), error) from error
+
+
+        def remove_tree(backup_fd: int, relative: bytes) -> None:
+            """Deletes a tree under the backup folder by first moving it into .trash.
+
+            A kill half-way through a delete then never leaves a half-deleted tree under
+            a name that counts; .trash is emptied at the next start.
+            """
+            *parents, name = relative.split(b"/")
+            parent_fd = open_path(backup_fd, tuple(parents))
+            try:
+                trash_fd = ensure_folder(backup_fd, TRASH)
+                try:
+                    # A unique name, in case an earlier delete of the same tree stopped half-way.
+                    trashed = name + b"." + os.urandom(4).hex().encode()
+                    os.rename(name, trashed, src_dir_fd=parent_fd, dst_dir_fd=trash_fd)
+                    delete_tree(trash_fd, trashed)
+                finally:
+                    os.close(trash_fd)
+            finally:
+                os.close(parent_fd)
+
+
+        def discard_leftovers(backup_fd: int) -> None:
+            """Removes what an interrupted run left behind: .partial and anything in .trash."""
+            if lstat_at(PARTIAL, backup_fd) is not None:
+                remove_tree(backup_fd, PARTIAL)
+            trash_fd = open_folder(TRASH, backup_fd)
+            if trash_fd is None:
+                return
+            try:
+                for name in listing(trash_fd):
+                    delete_tree(trash_fd, name)
+            finally:
+                os.close(trash_fd)
+
+
+        def shrank(before: int, after: int, percent: int) -> bool:
+            """True when after is down by more than percent of before."""
+            return after * 100 < before * (100 - percent)
+
+
+        def counts_shrank(before: dict[str, int], after: dict[str, int], percent: int) -> bool:
+            return shrank(before["entries"], after["entries"], percent) or shrank(before["bytes"], after["bytes"], percent)
+
+
+        def shrink_findings(previous: RunSummary, new: RunSummary, settings: Settings) -> ShrinkFindings:
+            percent = settings.shrink_percent
+            whole_tree = counts_shrank(
+                {"entries": previous.entries, "bytes": previous.bytes}, {"entries": new.entries, "bytes": new.bytes}, percent
+            )
+            # A folder that is gone altogether counts as shrunk to nothing.
+            gone = {"entries": 0, "bytes": 0}
+            folders = sorted(
+                name
+                for name, before in previous.folders.items()
+                if before["entries"] >= settings.shrink_min_entries
+                and counts_shrank(before, new.folders.get(name, gone), percent)
+            )
+            return ShrinkFindings(folders=folders, whole_tree=whole_tree)
+
+
+        def iso_week(name: str) -> tuple[int, int]:
+            year, week, _ = datetime.date(*time.strptime(name, NAME_FORMAT)[:3]).isocalendar()
+            return year, week
+
+
+        def select_prunable(names: list[str], held: set[str], keep_daily: int, keep_weekly: int) -> list[str]:
+            """The snapshots retention lets go of.
+
+            Kept: the newest keep_daily, the newest of each of the last keep_weekly ISO
+            weeks that have one, and every held snapshot.
+            """
+            ordered = sorted(names)
+            newest_of_week = {}
+            for name in ordered:
+                newest_of_week[iso_week(name)] = name
+            weekly = sorted(newest_of_week.values())[-keep_weekly:]
+            kept = set(ordered[-keep_daily:]) | set(weekly) | held
+            return [name for name in ordered if name not in kept]
+
+
+        def load_state(backup_fd: int) -> State:
+            """The saved state, or an empty one when it is missing or unreadable.
+
+            It is advisory, so a damaged file is reported and replaced, never allowed to
+            stop the backups.
+            """
+            try:
+                state_fd = os.open(STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=backup_fd)
+            except FileNotFoundError:
+                log("STATE: no state.json yet; starting with no holds and no unsettled streaks")
+                return State()
+            except OSError as error:
+                return unreadable_state(error)
+            try:
+                with os.fdopen(state_fd, "rb") as state_file:
+                    return State.from_json(state_file.read().decode())
+            except (OSError, ValueError, TypeError) as error:
+                return unreadable_state(error)
+
+
+        def unreadable_state(error: Exception) -> State:
+            log(
+                f"STATE: state.json could not be read ({error}); starting with an empty one. Any hold it "
+                "recorded is lost, so the snapshot it protected is pruned like any other"
+            )
+            return State()
+
+
+        def save_state(backup_fd: int, state: State) -> None:
+            """Writes state.json through a temporary file and a rename, so a kill leaves the old one whole."""
+            temporary = STATE_FILE + b".tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
+            state_fd = os.open(temporary, flags, 0o600, dir_fd=backup_fd)
+            try:
+                write_all(state_fd, state.to_json().encode())
+                os.fsync(state_fd)
+            finally:
+                os.close(state_fd)
+            os.replace(temporary, STATE_FILE, src_dir_fd=backup_fd, dst_dir_fd=backup_fd)
 
 
         class Deadline:

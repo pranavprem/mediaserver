@@ -462,8 +462,9 @@ class SnapshotCase(unittest.TestCase):
     def partial(self, relative=b""):
         return os.path.join(self.backup, b".partial", relative)
 
-    def snapshot(self, name, relative=b""):
-        return os.path.join(self.backup, b"snapshots", name.encode(), relative)
+    def snapshot(self, name, relative=None):
+        path = os.path.join(self.backup, b"snapshots", name.encode())
+        return path if relative is None else os.path.join(path, relative)
 
     def age(self):
         """Gives every folder and symlink the old fixture time; files have it already."""
@@ -508,9 +509,9 @@ class SnapshotCase(unittest.TestCase):
         os.makedirs(os.path.join(self.backup, b"snapshots"), exist_ok=True)
         os.rename(self.partial(), self.snapshot(name))
 
-    def assert_failed(self, *expected_words):
+    def assert_failed(self, *expected_words, previous=None):
         with self.assertRaises(self.script.RunFailed) as raised:
-            self.build()
+            self.build(previous)
         for word in expected_words:
             self.assertIn(word, str(raised.exception))
         self.assertFalse(os.path.lexists(self.partial()), "a failed run must remove .partial")
@@ -532,6 +533,47 @@ class SnapshotCase(unittest.TestCase):
 
     def inode(self, path):
         return os.lstat(path).st_ino
+
+    def at_backup(self, function, *args):
+        """Calls one of the script's functions with a handle on the backup folder."""
+        backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return function(backup_fd, *args)
+        finally:
+            os.close(backup_fd)
+
+    def publish(self, name, summary):
+        self.at_backup(self.script.publish, name, summary)
+
+    def snapshots(self):
+        return self.at_backup(self.script.list_snapshots)
+
+    def tree_identity(self, root):
+        """Inode, mode and modification time of everything under root: what must never change."""
+        identity = {}
+        for folder, folders, files in os.walk(root):
+            for name in [b"."] + folders + files:
+                info = os.lstat(os.path.join(folder, name))
+                identity[os.path.join(folder, name)] = (info.st_ino, info.st_mode, info.st_mtime_ns, info.st_size)
+        return identity
+
+
+class Killed(BaseException):
+    """The script being killed part-way through a step."""
+
+
+def summary_with(script, entries=1000, size=1_000_000, folders=None):
+    return script.RunSummary(
+        entries=entries,
+        bytes=size,
+        copied_files=0,
+        linked_files=0,
+        skipped_special=0,
+        folders=folders or {},
+        unsettled=[],
+        started=0.0,
+        seconds=0.0,
+    )
 
 
 class BuildSnapshot(SnapshotCase):
@@ -788,6 +830,242 @@ class BuildSnapshotAsRoot(SnapshotCase):
             self.inode(self.snapshot("2026-12-01_053000", b"app/private/key")),
         )
         self.assert_matches_source(self.partial())
+
+
+class Publish(SnapshotCase):
+    NAME = "2026-12-01_053000"
+
+    def test_publish_turns_the_tree_into_a_snapshot_with_its_summary(self):
+        self.rich_tree()
+        summary = self.build()
+        self.publish(self.NAME, summary)
+        self.assertEqual(self.snapshots(), [self.NAME])
+        self.assertFalse(os.path.lexists(self.partial()))
+        with open(self.snapshot(self.NAME, b".config-backup.json")) as summary_file:
+            self.assertEqual(self.script.RunSummary.from_json(summary_file.read()), summary)
+        published = manifest(self.snapshot(self.NAME))
+        del published[b".config-backup.json"]
+        # Includes the root's own times, which adding the summary must not change.
+        self.assertEqual(published, without_specials(manifest(self.source)))
+
+    def test_an_existing_snapshot_is_never_replaced(self):
+        self.rich_tree()
+        self.publish(self.NAME, self.build())
+        before = self.tree_identity(self.snapshot(self.NAME))
+        summary = self.build()
+        with self.assertRaises(self.script.RunFailed):
+            self.publish(self.NAME, summary)
+        self.assertEqual(self.tree_identity(self.snapshot(self.NAME)), before)
+
+    def test_killed_between_summary_and_rename_publishes_nothing(self):
+        self.rich_tree()
+        summary = self.build()
+
+        def rename(*args, **kwargs):
+            raise Killed
+
+        self.hook(rename=rename)
+        with self.assertRaises(Killed):
+            self.publish(self.NAME, summary)
+        self.assertTrue(os.path.exists(self.partial(b".config-backup.json")))
+        self.assertEqual(self.snapshots(), [])
+
+    def test_only_folders_with_snapshot_names_count(self):
+        os.makedirs(self.snapshot("2026-12-03_053000"))
+        os.mkdir(self.snapshot("2026-12-01"))
+        os.mkdir(self.snapshot("2026-12-01_053000.old"))
+        self.write_at(self.snapshot("notes.txt"), b"stray")
+        self.write_at(self.snapshot("2026-12-02_053000"), b"a file, not a folder")
+        os.symlink(self.snapshot("2026-12-03_053000"), self.snapshot("2026-12-04_053000"))
+        os.mkdir(self.partial())
+        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+
+    def test_no_snapshots_folder_means_no_snapshots(self):
+        self.assertEqual(self.snapshots(), [])
+
+    def test_disk_full_mid_copy_fails_and_leaves_earlier_snapshots_alone(self):
+        self.rich_tree()
+        self.publish(self.NAME, self.build())
+        before = self.tree_identity(self.snapshot(self.NAME))
+        # Only the changed database is copied; everything else is linked to the
+        # earlier snapshot. The disk fills up during its second megabyte.
+        self.write(b"app/db.sqlite", os.urandom(2 * 1024 * 1024), 0o600)
+        full_chunks = []
+
+        def write(fd, data):
+            if len(data) == 1024 * 1024:
+                full_chunks.append(fd)
+                if len(full_chunks) > 1:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return os.write(fd, data)
+
+        self.hook(write=write)
+        message = self.assert_failed("ENOSPC", "Free up space", previous=self.NAME)
+        self.assertIn("app/db.sqlite", message)
+        self.assertEqual(self.tree_identity(self.snapshot(self.NAME)), before)
+
+
+class RemoveTree(SnapshotCase):
+    def setUp(self):
+        super().setUp()
+        self.rich_tree()
+        self.publish("2026-12-01_053000", self.build())
+        self.publish("2026-12-02_053000", self.build(previous="2026-12-01_053000"))
+
+    def test_removing_a_snapshot_leaves_the_files_it_shares_with_another(self):
+        newer = manifest(self.snapshot("2026-12-02_053000"))
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000")
+        self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
+        self.assertEqual(manifest(self.snapshot("2026-12-02_053000")), newer)
+        self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
+
+    def test_killed_after_the_move_leaves_nothing_under_the_name_and_the_next_start_empties_trash(self):
+        def rename(*args, **kwargs):
+            os.rename(*args, **kwargs)
+            raise Killed
+
+        self.hook(rename=rename)
+        with self.assertRaises(Killed):
+            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000")
+        self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
+        self.assertEqual(len(os.listdir(os.path.join(self.backup, b".trash"))), 1)
+        self.script.os = os
+        self.at_backup(self.script.discard_leftovers)
+        self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
+
+    def test_leftovers_of_an_interrupted_run_are_removed(self):
+        os.makedirs(self.partial(b"half/copied"))
+        self.at_backup(self.script.discard_leftovers)
+        self.assertFalse(os.path.lexists(self.partial()))
+        self.assertEqual(self.snapshots(), ["2026-12-01_053000", "2026-12-02_053000"])
+
+
+class Retention(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+
+    def daily(self, first, days):
+        start = local(first + " 05:30:00")
+        return [self.script.snapshot_name(start + day * 86400) for day in range(days)]
+
+    def test_keeps_seven_daily_and_the_newest_of_each_of_four_weeks(self):
+        # 2026-11-20 is a Friday: the names span ISO weeks 47, 48 and 49.
+        names = self.daily("2026-11-20", 12)
+        prunable = self.script.select_prunable(names, set(), 7, 4)
+        self.assertEqual(
+            prunable,
+            ["2026-11-20_053000", "2026-11-21_053000", "2026-11-23_053000", "2026-11-24_053000"],
+        )
+
+    def test_weekly_keep_reaches_back_four_weeks_and_no_further(self):
+        names = self.daily("2026-10-01", 60)
+        kept = sorted(set(names) - set(self.script.select_prunable(names, set(), 7, 4)))
+        # The newest 7 (Monday 2026-11-23 to Sunday 2026-11-29, all of ISO week
+        # 48) plus the Sundays that end weeks 45, 46 and 47.
+        self.assertEqual(kept[:3], ["2026-11-08_053000", "2026-11-15_053000", "2026-11-22_053000"])
+        self.assertEqual(kept[3:], names[-7:])
+
+    def test_a_held_snapshot_is_never_pruned(self):
+        names = self.daily("2026-11-20", 12)
+        self.assertNotIn("2026-11-20_053000", self.script.select_prunable(names, {"2026-11-20_053000"}, 7, 4))
+
+    def test_fewer_snapshots_than_kept_daily_prunes_nothing(self):
+        self.assertEqual(self.script.select_prunable(self.daily("2026-11-20", 6), set(), 7, 4), [])
+
+
+class Shrink(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+        self.settings = self.script.parse_settings(enabled_environment())
+
+    def findings(self, previous, new):
+        return self.script.shrink_findings(previous, new, self.settings)
+
+    def test_whole_tree_below_half_its_entries(self):
+        found = self.findings(summary_with(self.script, entries=1000), summary_with(self.script, entries=490))
+        self.assertTrue(found.whole_tree)
+
+    def test_whole_tree_at_exactly_half_is_not_a_shrink(self):
+        found = self.findings(summary_with(self.script, entries=1000), summary_with(self.script, entries=500))
+        self.assertFalse(found.whole_tree)
+
+    def test_whole_tree_below_half_its_bytes(self):
+        found = self.findings(summary_with(self.script, size=1000), summary_with(self.script, size=400))
+        self.assertTrue(found.whole_tree)
+
+    def test_folder_that_lost_more_than_half(self):
+        before = summary_with(self.script, folders={"app": {"entries": 1000, "bytes": 10}})
+        after = summary_with(self.script, folders={"app": {"entries": 400, "bytes": 10}})
+        self.assertEqual(self.findings(before, after).folders, ["app"])
+
+    def test_small_folders_are_not_checked(self):
+        before = summary_with(self.script, folders={"tiny": {"entries": 30, "bytes": 10}})
+        after = summary_with(self.script, folders={"tiny": {"entries": 0, "bytes": 0}})
+        self.assertEqual(self.findings(before, after).folders, [])
+
+    def test_a_folder_that_disappeared_counts_as_shrunk_to_nothing(self):
+        before = summary_with(self.script, folders={"app": {"entries": 60, "bytes": 10}})
+        self.assertEqual(self.findings(before, summary_with(self.script)).folders, ["app"])
+
+    def test_growth_is_not_a_shrink(self):
+        before = summary_with(self.script, entries=100, folders={"app": {"entries": 60, "bytes": 10}})
+        after = summary_with(self.script, entries=200, folders={"app": {"entries": 90, "bytes": 20}})
+        found = self.findings(before, after)
+        self.assertEqual((found.folders, found.whole_tree), ([], False))
+
+
+class StateFile(SnapshotCase):
+    def state_path(self):
+        return os.path.join(self.backup, b"state.json")
+
+    def load(self):
+        return self.at_backup(self.script.load_state)
+
+    def test_saved_state_loads_back(self):
+        state = self.script.State(
+            holds={"2026-12-01_053000": 1.5},
+            unsettled_streaks={os.fsdecode(b"caf\xe9"): 2},
+            whole_tree_shrink_until=3.5,
+            last_full_snapshot="2026-12-01_053000",
+            last_failure="the disk is full",
+            last_failure_at=4.5,
+        )
+        self.at_backup(self.script.save_state, state)
+        self.assertEqual(self.load(), state)
+
+    def test_missing_empty_truncated_or_garbled_state_loads_empty_with_a_log_line(self):
+        contents = {
+            "empty": b"",
+            "truncated": b'{"holds": {"2026-12-01_053000": 1.',
+            "not json": b"\x00\xffgarbage",
+            "wrong shape": b"[1, 2, 3]",
+            "wrong types": b'{"holds": "everything"}',
+            "unknown field": b'{"holds": {}, "colour": "blue"}',
+        }
+        for why, content in contents.items():
+            with self.subTest(why):
+                self.script.messages.clear()
+                self.write_at(self.state_path(), content)
+                self.assertEqual(self.load(), self.script.State())
+                self.assertEqual(len(self.script.messages), 1)
+                self.assertTrue(self.script.messages[0].startswith("STATE"))
+        os.unlink(self.state_path())
+        self.script.messages.clear()
+        self.assertEqual(self.load(), self.script.State())
+        self.assertEqual(len(self.script.messages), 1)
+
+    def test_killed_between_write_and_rename_leaves_the_old_file_whole(self):
+        old = self.script.State(holds={"2026-12-01_053000": 1.0})
+        self.at_backup(self.script.save_state, old)
+
+        def replace(*args, **kwargs):
+            raise Killed
+
+        self.hook(replace=replace, rename=replace)
+        with self.assertRaises(Killed):
+            self.at_backup(self.script.save_state, self.script.State(last_failure="newer"))
+        self.script.os = os
+        self.assertEqual(self.load(), old)
 
 
 class Idle(unittest.TestCase):
