@@ -965,6 +965,37 @@ class BuildSnapshot(SnapshotCase):
         )
         self.assertEqual(summary.split_hardlinks, 0)
 
+    def test_a_file_linked_again_after_a_same_owner_chown_leaves_no_temporary_name(self):
+        # An app's start-up chown -R to the owner it already has moves only the change
+        # time. The settle walk then links the file to the same previous copy again, and
+        # renaming one link over another link to the same file does nothing (POSIX).
+        self.rich_tree()
+        self.build()
+        self.keep("2026-12-01_053000")
+        older = self.tree_identity(self.snapshot("2026-12-01_053000"))
+        config = self.source_path(b"app/config.xml")
+        chowned = []
+
+        def link_hook(source, target, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+            os.link(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+            if source == b"config.xml" and not chowned:
+                chowned.append(source)
+                info = os.lstat(config)
+                os.chown(config, info.st_uid, info.st_gid)
+
+        self.hook(link=link_hook)
+        summary = self.build("2026-12-01_053000")
+        self.script.os = os
+        self.assertTrue(chowned)
+        self.at_backup(self.script.publish, "2026-12-02_053000", summary, self.progress)
+        published = self.snapshot("2026-12-02_053000")
+        self.assertEqual([path for path in manifest(published) if b".config-backup-" in path], [])
+        self.assertEqual(
+            self.inode(os.path.join(published, b"app/config.xml")),
+            self.inode(self.snapshot("2026-12-01_053000", b"app/config.xml")),
+        )
+        self.assertEqual(self.tree_identity(self.snapshot("2026-12-01_053000")), older)
+
     def test_a_failed_build_leaves_no_handle_open(self):
         self.rich_tree()
         self.build()

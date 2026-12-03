@@ -1228,6 +1228,18 @@ services:
             return TEMPORARY_PREFIX + os.urandom(8).hex().encode()
 
 
+        def rename_into_place(temporary: bytes, name: bytes, folder_fd: int) -> None:
+            """Renames a new copy over the old one.
+
+            When both names are already links to the same file the rename does nothing
+            and leaves the temporary name behind (POSIX), as when an unchanged file is
+            linked to the same previous copy again; it is then removed instead.
+            """
+            os.rename(temporary, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            if lstat_at(temporary, folder_fd) is not None:
+                os.unlink(temporary, dir_fd=folder_fd)
+
+
         def write_all(file_fd: int, data: bytes) -> None:
             view = memoryview(data)
             while view:
@@ -1518,7 +1530,7 @@ services:
                 os.chown(temporary, current.st_uid, current.st_gid, dir_fd=target_fd, follow_symlinks=False)
                 times = (current.st_atime_ns, current.st_mtime_ns)
                 os.utime(temporary, ns=times, dir_fd=target_fd, follow_symlinks=False)
-                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                rename_into_place(temporary, name, target_fd)
                 clean = after is not None and unchanged(current, after)
                 folder.children[name] = Entry(Recorded.of(current), clean=clean, target=link_target)
 
@@ -1563,7 +1575,7 @@ services:
                         return False
                 finally:
                     os.close(parent_fd)
-                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                rename_into_place(temporary, name, target_fd)
                 self.record(folder, name, other, path)
                 return True
 
@@ -1582,7 +1594,7 @@ services:
                 if not try_link(name, previous_fd, temporary, target_fd):
                     return False
                 after = lstat_at(name, source_fd)
-                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                rename_into_place(temporary, name, target_fd)
                 clean = after is not None and is_clean(current, after, decided, self.settings.racy_seconds)
                 entry = Entry(Recorded.of(current), size=current.st_size, clean=clean, linked=True)
                 self.record(folder, name, entry, path)
@@ -1614,7 +1626,7 @@ services:
                         os.close(writer)
                 finally:
                     os.close(reader)
-                os.rename(temporary, name, src_dir_fd=target_fd, dst_dir_fd=target_fd)
+                rename_into_place(temporary, name, target_fd)
                 clean = is_clean(before, after, read_started, self.settings.racy_seconds)
                 self.record(folder, name, Entry(Recorded.of(before), size=size, clean=clean), path)
 
