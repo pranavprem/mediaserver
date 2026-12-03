@@ -2275,18 +2275,26 @@ services:
 
             A run saves through it at each step, so a failure is recorded on top of what
             was actually saved (a hold placed before publishing included), never on top
-            of an older copy that would overwrite it.
+            of an older copy that would overwrite it. Until the backup folder has passed
+            check_dedicated, saving only keeps the state in memory: nothing at all is
+            written to a folder that may not be this service's.
             """
 
             def __init__(self, backup_fd: int, state: State) -> None:
                 self.backup_fd = backup_fd
                 self.current = state
+                self.folder_approved = False
+
+            def approve_folder(self) -> None:
+                """Called once check_dedicated has passed for this backup folder."""
+                self.folder_approved = True
 
             def save(self, state: State, when: str) -> None:
-                try:
-                    save_state(self.backup_fd, state)
-                except OSError as error:
-                    raise failure(f"saving state.json {when}", error) from error
+                if self.folder_approved:
+                    try:
+                        save_state(self.backup_fd, state)
+                    except OSError as error:
+                        raise failure(f"saving state.json {when}", error) from error
                 self.current = state
 
 
@@ -2358,6 +2366,7 @@ services:
             settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
         ) -> None:
             check_dedicated(backup_fd, source_fd)
+            keeper.approve_folder()
             try:
                 live = os.fstat(source_fd)
             except OSError as error:
@@ -2403,15 +2412,11 @@ services:
             return max(retry, next_scheduled(snapshot_time(names[-1]), settings.hour, settings.minute))
 
 
-        def record_failure(
-            settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED", save: bool = True
-        ) -> State:
+        def record_failure(settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED") -> State:
             failed_at = time.time()
             next_attempt = next_attempt_at(settings, keeper.backup_fd, failed_at)
             log(f"{label}: {reason}. Next attempt at {local_clock(next_attempt)}")
             state = dataclasses.replace(keeper.current, last_failure=reason, last_failure_at=failed_at, run_started=0.0)
-            if not save:
-                return state
             try:
                 keeper.save(state, "to record the failure")
             except RunFailed as error:
@@ -2469,6 +2474,7 @@ services:
                 # Nothing is written to a folder that is not ours; the first run says so.
                 log(f"STATE: the unfinished run is left alone for now: {error}")
                 return state, False
+            keeper.approve_folder()
             try:
                 name = published_by(state, backup_fd)
                 if name is not None:
@@ -2504,9 +2510,6 @@ services:
             except Stopped:
                 end_stopped_run(keeper, backup_fd)
                 raise
-            except ForeignFolder as refused:
-                # Kept in memory only: not even state.json goes into a folder that is not ours.
-                return record_failure(settings, keeper, str(refused), save=False)
             except RunFailed as failed:
                 reason = str(failed)
             except Exception as error:  # noqa: BLE001 - a bug, see below

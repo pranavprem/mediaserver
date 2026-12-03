@@ -1650,6 +1650,51 @@ class RunOnce(RunCase):
         self.rich_tree()
         self.assert_refused_and_untouched(os.path.dirname(self.source))
 
+    def test_a_backup_folder_that_cannot_be_listed_gets_nothing_written(self):
+        self.rich_tree()
+        self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        backup = os.stat(self.backup).st_ino
+        listing = self.script.listing
+
+        def failing_listing(folder_fd):
+            if os.fstat(folder_fd).st_ino == backup:
+                raise OSError(errno.EIO, "Input/output error")
+            return listing(folder_fd)
+
+        self.script.listing = failing_listing
+        before = self.everything_under(self.backup)
+        self.run_once()
+        self.assertIn("reading the backup folder failed", self.state.last_failure)
+        self.assertEqual(self.everything_under(self.backup), before)
+
+    def test_a_bug_before_the_folder_is_checked_gets_nothing_written(self):
+        self.rich_tree()
+
+        def broken(*args):
+            raise ZeroDivisionError("division by zero")
+
+        self.script.check_dedicated = broken
+        self.run_once()
+        self.assertIn("bug", self.state.last_failure)
+        self.assertEqual(os.listdir(self.backup), [])
+
+    def test_a_stop_while_the_folder_is_refused_gets_nothing_written(self):
+        self.rich_tree()
+        self.at_backup(self.script.save_state, self.script.State(run_started=self.clock() - 60))
+        self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        self.state = self.at_backup(self.script.load_state)
+        before = self.everything_under(self.backup)
+        listing = self.script.listing
+
+        def stopped_while_listing(folder_fd):
+            self.script.listing = listing
+            raise self.script.Stopped("SIGTERM")
+
+        self.script.listing = stopped_while_listing
+        with self.assertRaises(self.script.Stopped):
+            self.run_once()
+        self.assertEqual(self.everything_under(self.backup), before)
+
     def test_the_folder_may_hold_what_this_service_leaves_there(self):
         self.rich_tree()
         os.makedirs(os.path.join(self.backup, b"snapshots"))
