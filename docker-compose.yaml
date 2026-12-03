@@ -2248,7 +2248,8 @@ services:
                 raise ForeignFolder(
                     f"the backup folder holds entries this service did not make ({first_names(foreign)}), so "
                     "nothing was written to it. CONFIG_BACKUP_ROOT must be a new, empty folder used only for "
-                    "config snapshots: point it at one and redeploy"
+                    "config snapshots: point it at one and redeploy, or, if this folder is already this service's "
+                    "own, remove the listed entries (needs root)"
                 )
 
 

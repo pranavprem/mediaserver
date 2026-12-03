@@ -575,7 +575,7 @@ Then add a scrape job to `prometheus.yml` targeting that container.
 
 ### Turning it on
 
-Set `CONFIG_BACKUP_ROOT` in the stack environment (Portainer, or `.env`) to an **absolute** path of a **new, empty folder** on a **different disk** from `CONFIG_ROOT`, used for nothing else, for example `/path/to/config-snapshots`, and redeploy. Docker creates the folder if it is missing. The service makes it root-only (owner root, mode 0700). If the folder holds anything the service did not make, every run is refused, the container is unhealthy, and nothing at all is written there. Optionally set `CONFIG_BACKUP_TIME` (local `HH:MM`, default `05:30`).
+Set `CONFIG_BACKUP_ROOT` in the stack environment (Portainer, or `.env`) to an **absolute** path of a **new, empty folder** on a **different disk** from `CONFIG_ROOT`, used for nothing else, for example `/path/to/config-snapshots`, and redeploy. Docker creates the folder if it is missing. The service makes it root-only (owner root, mode 0700). If the folder holds anything the service did not make, every run is refused, the container is unhealthy, and nothing at all is written there. So use a folder inside a disk, not the root of a disk or a share: system folders such as `lost+found`, or files a desktop file browser leaves behind, get it refused. Optionally set `CONFIG_BACKUP_TIME` (local `HH:MM`, default `05:30`).
 
 - Left empty (the default), the container idles: it logs `DISABLED`, reports healthy and copies nothing. It is still a root container with read access to `CONFIG_ROOT` and no network, plus an empty named volume `config-backup`.
 - A bare word such as `backups` makes Compose reject the whole stack. A relative path such as `./backups` would land inside the deploy's checkout, so the service refuses it and stays unhealthy with a `SETTINGS` line.
@@ -609,7 +609,7 @@ Each snapshot is a plain folder tree with every owner, group, mode, time and sym
 | healthy, log says `DISABLED` | `CONFIG_BACKUP_ROOT` is empty: **no backup is being taken** |
 | unhealthy, with an `UNHEALTHY:` line | That line gives the cause and what to do: no snapshot for 36 hours; the last run failed (disk full, read-only, I/O error, verification, a backup folder that holds anything else); the backup folder is on the same filesystem as the config folder; a folder kept changing throughout the copy three nights in a row; the whole folder shrank; the clock is behind; or the previous run never finished (killed, or out of memory: raise `mem_limit` if it repeats) |
 | unhealthy, last line `SETTINGS:` | A setting is invalid (for example a relative `CONFIG_BACKUP_ROOT`); the line says which and how to fix it |
-| unhealthy, last line `STARTED:`, no `UNHEALTHY:` line | A run is stuck, usually in a disk operation that does not return. Check both disks, then restart the container; the run is tried again |
+| unhealthy, no `PUBLISHED:` or `FAILED:` line after the last `STARTED:`, and no `UNHEALTHY:` line | A run is stuck, usually in a disk operation that does not return. Check both disks, then restart the container; the run is tried again |
 | exited | Docker could not mount `CONFIG_ROOT` (for example the disk or the folder a link points to is missing). **No backup is being taken**; treat it like unhealthy |
 
 Nothing sends a notification; the state shows in Portainer and `docker ps`, the reason in the container's log (Dozzle).
@@ -649,7 +649,7 @@ cp -a /path/to/config-snapshots/snapshots/2026-12-03_053000/sonarr /path/to/conf
 # 4. Start the app. Delete sonarr.broken once it works.
 ```
 
-**The whole folder**, when the disk under `CONFIG_ROOT` is gone: stop every stack that mounts the config folder (Portainer included, so this is done from a root shell), copy the newest snapshot to a fresh folder, point `CONFIG_ROOT` (or the link it goes through) at the copy, and start the stacks again.
+**The whole folder**, when the disk under `CONFIG_ROOT` is gone: stop every stack that mounts the config folder (Portainer included, so this is done from a root shell), copy the newest snapshot to a fresh folder **outside** the backup folder, point `CONFIG_ROOT` (or the link it goes through) at the copy, and start the stacks again. A `CONFIG_ROOT` that points into the backup folder is refused.
 
 ```bash
 cp -a /path/to/config-snapshots/snapshots/2026-12-03_053000 /path/to/new-config

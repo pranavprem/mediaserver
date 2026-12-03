@@ -1636,6 +1636,7 @@ class RunOnce(RunCase):
         self.assertIn("notes.txt", line)
         self.assertIn("photos", line)
         self.assertIn("and 1 more", line)
+        self.assertIn("if this folder is already this service's own, remove the listed entries (needs root)", line)
         self.assertNotIn("x" * 60, line, "long names are shortened")
         self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o755)
         # An hour later, still refused, still nothing written.
