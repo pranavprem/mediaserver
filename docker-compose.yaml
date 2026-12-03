@@ -2574,7 +2574,8 @@ services:
                 self.announcer = Announcer()
                 # A redeploy restarts every app at once; let them settle before copying.
                 # Waits use the monotonic clock, so a time sync cannot skip or stretch them.
-                self.next_attempt = time.monotonic() + settings.startup_delay_seconds
+                self.startup_ends = time.monotonic() + settings.startup_delay_seconds
+                self.next_attempt = self.startup_ends
                 if self.state.run_started:
                     self.state, failed = settle_unfinished_run(settings, self.state, backup_fd, source_fd)
                     if failed:
@@ -2595,9 +2596,10 @@ services:
                 except RunFailed as error:
                     self.announcer.report([str(error)], now)
                     return
-                if self.refusal and not refusal:
-                    # Fixed: try at once rather than an hour after the last refusal.
-                    self.next_attempt = time.monotonic()
+                if self.refusal and not refusal and self.state.last_failure == self.refusal:
+                    # The run was refused for this alone, and that is fixed: try again now
+                    # rather than an hour later, though never inside the startup delay.
+                    self.next_attempt = max(time.monotonic(), self.startup_ends)
                 self.refusal = refusal
                 problems = health_problems(now, names, self.state, self.settings, on_same_filesystem, self.started, refusal)
                 self.announcer.report(problems, now)

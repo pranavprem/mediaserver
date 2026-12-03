@@ -2200,6 +2200,37 @@ class Loop(RunCase):
         self.poll()
         self.assertGreater(self.deadline_value(), self.clock())
 
+    def test_a_folder_fixed_during_the_startup_delay_still_waits_for_the_delay(self):
+        # A redeploy restarts every app at once; a quick fix must not start a copy then.
+        notes = self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        self.restart()
+        self.poll(after=0)
+        self.poll(after=60)
+        os.unlink(notes)
+        self.poll(after=60)
+        self.poll(after=60, times=12)
+        self.assertEqual(self.snapshots(), [], "nothing before the 15 minutes are up")
+        self.poll(after=60)
+        self.assertEqual(len(self.snapshots()), 1)
+
+    def test_an_entry_that_comes_and_goes_does_not_bring_a_failed_run_forward(self):
+        self.poll(after=900)
+
+        def disk_full(*args):
+            raise self.script.RunFailed("the disk is full")
+
+        self.script.build_snapshot = disk_full
+        self.poll(after=86400)
+        started = len(self.lines("STARTED"))
+        flapping = os.path.join(self.backup, b"flap")
+        for number in range(10):
+            if number % 2 == 0:
+                self.write_at(flapping, b"x")
+            else:
+                os.unlink(flapping)
+            self.poll()
+        self.assertEqual(len(self.lines("STARTED")), started, "the next attempt stays an hour after the failure")
+
     def test_a_config_folder_mounted_from_a_snapshot_is_unhealthy_from_the_first_poll(self):
         self.poll(after=900)
         live = os.open(self.snapshot(self.snapshots()[0]), os.O_RDONLY | os.O_DIRECTORY)
