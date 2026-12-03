@@ -1014,6 +1014,29 @@ class BuildSnapshot(SnapshotCase):
             self.build("2026-12-01_053000")
         self.assertEqual(len(os.listdir("/dev/fd")), handles)
 
+    def test_progress_is_reported_while_folders_are_finished_and_verified(self):
+        self.rich_tree()
+        phases = []
+        for name in ("finish_folders", "verify_snapshot"):
+            real = getattr(self.script, name)
+
+            def in_phase(*args, real=real, name=name):
+                # finish_folders calls itself through this wrapper; only the outer call ends the phase.
+                outer = self.phase is None
+                self.phase = name
+                try:
+                    return real(*args)
+                finally:
+                    if outer:
+                        self.phase = None
+
+            setattr(self.script, name, in_phase)
+        self.phase = None
+        self.progress = lambda: phases.append(self.phase)
+        self.build()
+        self.assertGreater(phases.count("finish_folders"), 3)
+        self.assertGreater(phases.count("verify_snapshot"), 10)
+
     def test_summary_survives_json_with_names_that_are_not_utf8(self):
         summary = self.script.RunSummary(
             entries=3,
