@@ -31,7 +31,7 @@ grafana/
   dashboards/         # mediaserver.json
   provisioning/       # Auto-provisioning for Grafana datasources + dashboards
 tests/gluetun-healer/ # run.sh (end-to-end, needs only Docker) + unit_test.py for the gluetun recovery
-tests/config-backup/  # unit_test.py for the config snapshots (script loaded from the compose file)
+tests/config-backup/  # unit_test.py (script loaded from the compose file) + run.sh (end-to-end, needs only Docker) for the config snapshots
 README.md             # Comprehensive setup guide
 CLAUDE.md             # This file
 ```

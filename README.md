@@ -140,7 +140,7 @@ Left at 0, the healer never restarts such a container (that would leave it exite
 - `recyclarr.yml` — Recyclarr quality profiles (API key placeholders on public repo)
 - `grafana/` — provisioning configs and dashboard JSONs
 - `tests/gluetun-healer/` — end-to-end and unit tests for the gluetun recovery (`run.sh` needs only Docker)
-- `tests/config-backup/` — tests for the config snapshots (`unit_test.py` needs only Python; its header shows how to run every case as root in a container)
+- `tests/config-backup/` — unit and end-to-end tests for the config snapshots (`unit_test.py` needs only Python, its header shows how to run every case as root in a container; `run.sh` needs only Docker)
 - `Makefile` — operational targets (see below)
 - `README.md`
 
@@ -650,7 +650,7 @@ cp -a /path/to/config-snapshots/snapshots/2026-12-03_053000 /path/to/new-config
 rm /path/to/new-config/.config-backup.json
 ```
 
-**Tests.** `tests/config-backup/unit_test.py` loads the script straight out of `docker-compose.yaml` and covers the schedule, the copy rules, publishing, retention, holds, state and health against real temporary folders. As an ordinary user it skips the cases that need root; its header shows how to run all of them as root in a container with the service's own flags.
+**Tests.** `tests/config-backup/unit_test.py` loads the script straight out of `docker-compose.yaml` and covers the schedule, the copy rules, publishing, retention, holds, state and health against real temporary folders. As an ordinary user it skips the cases that need root; its header shows how to run all of them as root in a container with the service's own flags. `tests/config-backup/run.sh` starts the service exactly as defined here, alone, against throwaway Docker volumes, and tries to break it: writers during the copy, kills at each step, a folder swapped for a symlink, a wiped or emptied config folder, a busy folder, a full disk, a stalled run, bad settings. It judges every copy with its own manifests and checksums, needs only Docker, and takes about ten minutes.
 
 ---
 
