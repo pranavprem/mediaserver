@@ -650,7 +650,8 @@ services:
       # The script keeps pushing this deadline forward while nothing is wrong,
       # and during a run whenever the copy makes progress. It lapses when the
       # script stops, a run stalls, or one of the problems the log names
-      # (overdue, failed, same disk, unsettled, shrunk, bad setting) is present.
+      # (overdue, failed, same disk, unsettled, shrunk, clock behind, bad
+      # setting) is present.
       test: ["CMD-SHELL", "[ \"$$(date +%s)\" -lt \"$$(cat /tmp/healthy-until)\" ]"]
       interval: 30s
       timeout: 5s
@@ -673,6 +674,8 @@ services:
         import time
         from collections.abc import Callable, Mapping
 
+        SOURCE = "/source"
+        BACKUP = "/backup"
         HEALTH_FILE = "/tmp/healthy-until"
         NAME_FORMAT = "%Y-%m-%d_%H%M%S"
         PARTIAL = b".partial"
@@ -1019,10 +1022,11 @@ services:
             return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
 
 
-        def failure(action: str, path: tuple[bytes, ...], error: OSError) -> RunFailed:
+        def failure(what: str, error: OSError) -> RunFailed:
+            """A RunFailed for an OSError: what was being done, the error, and advice for that error."""
             code = errno.errorcode.get(error.errno, str(error.errno))
             advice = ERROR_ADVICE.get(error.errno, DEFAULT_ADVICE)
-            return RunFailed(f"{action} {shown(path)} failed: {error.strerror} ({code}). {advice}")
+            return RunFailed(f"{what} failed: {error.strerror} ({code}). {advice}")
 
 
         def listing(folder_fd: int) -> list[bytes]:
@@ -1193,7 +1197,7 @@ services:
                 try:
                     return self.reconcile_entry(folder, name, source_fd, target_fd, previous_fd, path)
                 except OSError as error:
-                    raise failure("copying", path, error) from error
+                    raise failure(f"copying {shown(path)}", error) from error
 
             def reconcile_entry(
                 self,
@@ -1441,7 +1445,7 @@ services:
                             os.close(child_fd)
                 apply_metadata(folder_fd, folder.source)
             except OSError as error:
-                raise failure("setting owner, mode and times on", path, error) from error
+                raise failure(f"setting owner, mode and times on {shown(path)}", error) from error
 
 
         def entry_differences(
@@ -1483,7 +1487,7 @@ services:
                         finally:
                             os.close(child_fd)
             except OSError as error:
-                raise failure("verifying", path, error) from error
+                raise failure(f"verifying {shown(path)}", error) from error
             return differences
 
 
@@ -1540,7 +1544,7 @@ services:
                 finally:
                     os.close(snapshots_fd)
             except OSError as error:
-                raise failure("opening the previous snapshot", path, error) from error
+                raise failure(f"opening the previous snapshot {shown(path)}", error) from error
 
 
         def copy_into_partial(
@@ -1569,7 +1573,7 @@ services:
                 finally:
                     os.close(partial_fd)
             except OSError as error:
-                raise failure("building", (PARTIAL,), error) from error
+                raise failure("building .partial", error) from error
             return root, builder.unsettled
 
 
@@ -1662,7 +1666,7 @@ services:
                 finally:
                     os.close(snapshots_fd)
             except OSError as error:
-                raise failure("publishing", (SNAPSHOTS, name.encode()), error) from error
+                raise failure(f"publishing snapshots/{name}", error) from error
 
 
         def remove_tree(backup_fd: int, relative: bytes) -> None:
@@ -1804,6 +1808,324 @@ services:
                 self.written = value
 
 
+        def duration(seconds: int) -> str:
+            hours = seconds / 3600
+            return f"{hours:g} hour{'' if hours == 1 else 's'}"
+
+
+        def local_clock(moment: float) -> str:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(moment))
+
+
+        def freshness_problem(now: float, names: list[str], settings: Settings, started: float) -> str | None:
+            limit = duration(settings.max_age_seconds)
+            if not names:
+                if now - started > settings.max_age_seconds:
+                    return f"no snapshot has been taken in the {limit} since this container started; the lines above say why"
+                return None
+            newest = snapshot_time(names[-1])
+            if newest > now:
+                return (
+                    f"the clock reads earlier than the newest snapshot, {names[-1]}, so no snapshot is taken "
+                    "until it catches up. Check the host's clock and its time sync"
+                )
+            if now - newest > settings.max_age_seconds:
+                return (
+                    f"the newest snapshot, {names[-1]}, is more than {limit} old; the lines above say why no run "
+                    "has succeeded since"
+                )
+            return None
+
+
+        def health_problems(
+            now: float, names: list[str], state: State, settings: Settings, same_filesystem: bool, started: float
+        ) -> list[str]:
+            """Why the config folder is not protected right now; empty when it is.
+
+            Each item is a log line with the cause and what to do. It reads the same on
+            every poll while the cause lasts, so it can be logged once and then daily.
+            While the list is not empty the deadline stops moving.
+            """
+            if not settings.enabled:
+                return []
+            freshness = freshness_problem(now, names, settings, started)
+            problems = [freshness] if freshness else []
+            if state.last_failure:
+                problems.append(f"the last run failed and none has succeeded since: {state.last_failure}")
+            if same_filesystem:
+                problems.append(
+                    "the backup folder is on the same filesystem as the config folder, so losing that disk loses "
+                    "both. Point CONFIG_BACKUP_ROOT at a folder on another disk and redeploy"
+                )
+            problems += [
+                f"{shown((os.fsencode(folder),))} kept changing throughout the copy in {settings.unsettled_alert_runs} "
+                "or more runs in a row, so its snapshots may not be consistent. Find out what writes there at "
+                f"{settings.hour:02}:{settings.minute:02}, or stop that app then; this clears after the first run in "
+                "which it settles"
+                for folder, streak in sorted(state.unsettled_streaks.items())
+                if streak >= settings.unsettled_alert_runs
+            ]
+            if now < state.whole_tree_shrink_until:
+                problems.append(
+                    f"the config folder lost more than {settings.shrink_percent}% of its entries or bytes since "
+                    f"snapshot {state.last_full_snapshot}, which is kept as the last full copy. If that was not "
+                    "intended, restore from it (see the README). This clears by itself at "
+                    f"{local_clock(state.whole_tree_shrink_until)}"
+                )
+            return problems
+
+
+        class Announcer:
+            """Logs each problem when it appears and once a day while it lasts, and logs when all have cleared."""
+
+            def __init__(self) -> None:
+                self.logged_at: dict[str, float] = {}
+
+            def report(self, problems: list[str], now: float) -> None:
+                if not problems and self.logged_at:
+                    log("HEALTHY: every problem reported above has cleared")
+                self.logged_at = {problem: at for problem, at in self.logged_at.items() if problem in problems}
+                for problem in problems:
+                    if now - self.logged_at.get(problem, float("-inf")) >= DAY_SECONDS:
+                        log(f"UNHEALTHY: {problem}")
+                        self.logged_at[problem] = now
+
+
+        def run_progress(settings: Settings, deadline: Deadline, started: float, healthy: bool) -> Callable[[], None]:
+            """The progress callback for one run: enforces MAX_RUN_SECONDS and keeps the deadline moving.
+
+            The deadline moves only while the copy makes progress, so a stalled run turns
+            the container unhealthy, and never past the run's time limit. It does not
+            move at all if something was already wrong when the run began.
+            """
+            limit = started + settings.max_run_seconds
+
+            def progress() -> None:
+                now = time.time()
+                if now > limit:
+                    raise RunFailed(
+                        f"the run took longer than MAX_RUN_SECONDS ({duration(settings.max_run_seconds)}) and was "
+                        "stopped. A disk may be failing or very slow; check both. Raise MAX_RUN_SECONDS only if the "
+                        "config folder really needs that long"
+                    )
+                if healthy:
+                    deadline.push(min(now + 3 * settings.poll_seconds, limit))
+
+            return progress
+
+
+        def check_source(source_fd: int) -> None:
+            try:
+                empty = not os.listdir(source_fd)
+            except OSError as error:
+                raise failure("reading the config folder", error) from error
+            if empty:
+                # A missing disk or a wiped folder must not produce an empty snapshot
+                # that then rotates the good ones away.
+                raise RunFailed(
+                    "the config folder is empty, so nothing was copied and the existing snapshots are kept. Check "
+                    "that CONFIG_ROOT points at the right folder and that its disk is mounted"
+                )
+
+
+        def prepare_backup(backup_fd: int) -> list[str]:
+            """Makes the backup folder private, removes leftovers, and returns the published snapshots."""
+            try:
+                # Snapshots keep other users' files and set-id bits: only root may look inside.
+                os.chmod(backup_fd, 0o700)
+                discard_leftovers(backup_fd)
+                return list_snapshots(backup_fd)
+            except OSError as error:
+                raise failure("preparing the backup folder", error) from error
+
+
+        def read_summary(backup_fd: int, name: str) -> RunSummary | None:
+            try:
+                folder_fd = open_path(backup_fd, (SNAPSHOTS, name.encode()))
+                try:
+                    summary_fd = os.open(SUMMARY_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder_fd)
+                finally:
+                    os.close(folder_fd)
+                with os.fdopen(summary_fd, "rb") as summary_file:
+                    return RunSummary.from_json(summary_file.read().decode())
+            except (OSError, ValueError, TypeError) as error:
+                log(f"SUMMARY: the summary of snapshot {name} could not be read ({error})")
+                return None
+
+
+        def hold(state: State, name: str, until: float, reason: str) -> State:
+            log(f"HELD: snapshot {name} is kept until {local_clock(until)} because {reason}")
+            return dataclasses.replace(state, holds={**state.holds, name: max(until, state.holds.get(name, 0.0))})
+
+
+        def held_on_shrink(
+            settings: Settings, state: State, previous: str, before: RunSummary | None, new: RunSummary, now: float
+        ) -> State:
+            """Holds the previous snapshot when the new one shows the config folder shrank."""
+            until = now + settings.hold_seconds
+            if before is None:
+                # Without the previous summary a shrink cannot be ruled out; keeping
+                # one extra snapshot for a while is the safe side.
+                return hold(state, previous, until, "its summary is unreadable, so a shrink cannot be ruled out")
+            findings = shrink_findings(before, new, settings)
+            share = f"more than {settings.shrink_percent}% of its entries or bytes"
+            if findings.whole_tree:
+                state = dataclasses.replace(
+                    state, whole_tree_shrink_until=now + settings.shrink_alert_seconds, last_full_snapshot=previous
+                )
+                return hold(state, previous, until, f"the whole config folder lost {share} since")
+            if findings.folders:
+                folders = ", ".join(shown((os.fsencode(folder),)) for folder in findings.folders)
+                return hold(state, previous, until, f"each of these folders lost {share} since: {folders}")
+            return state
+
+
+        def updated_state(settings: Settings, state: State, backup_fd: int, previous: str | None, new: RunSummary) -> State:
+            """The state after a published run: streaks, holds, and no failure."""
+            now = time.time()
+            streaks = {folder: state.unsettled_streaks.get(folder, 0) + 1 for folder in new.unsettled}
+            state = dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0)
+            if previous is not None:
+                state = held_on_shrink(settings, state, previous, read_summary(backup_fd, previous), new, now)
+            return dataclasses.replace(state, holds={name: until for name, until in state.holds.items() if until > now})
+
+
+        def prune(backup_fd: int, state: State, settings: Settings) -> None:
+            held = set(state.holds)
+            for name in select_prunable(list_snapshots(backup_fd), held, settings.keep_daily, settings.keep_weekly):
+                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode())
+                log(f"PRUNED: snapshot {name}")
+
+
+        def describe(name: str, summary: RunSummary) -> str:
+            return (
+                f"PUBLISHED: snapshots/{name}: {summary.entries} entries, {summary.bytes // MEGABYTE} MB, "
+                f"{summary.copied_files} files copied, {summary.linked_files} linked to the previous snapshot, "
+                f"{summary.skipped_special} special files skipped, {summary.seconds:.0f} s"
+            )
+
+
+        def take_snapshot(
+            settings: Settings, state: State, source_fd: int, backup_fd: int, progress: Callable[[], None]
+        ) -> State:
+            check_source(source_fd)
+            names = prepare_backup(backup_fd)
+            name = next_name(time.time(), names)
+            previous = names[-1] if names else None
+            log(f"STARTED: snapshot {name}" + (f", linking unchanged files to {previous}" if previous else ""))
+            summary = build_snapshot(settings, source_fd, backup_fd, previous, progress, time.time)
+            publish(backup_fd, name, summary)
+            log(describe(name, summary))
+            if summary.unsettled:
+                folders = ", ".join(shown((os.fsencode(folder),)) for folder in summary.unsettled)
+                log(f"UNSETTLED: these kept changing throughout the copy and may not be consistent: {folders}")
+            try:
+                state = updated_state(settings, state, backup_fd, previous, summary)
+                # Saved before pruning, so a hold placed by this run survives a kill.
+                save_state(backup_fd, state)
+                prune(backup_fd, state, settings)
+            except OSError as error:
+                raise failure(f"after publishing {name}, saving state.json or pruning", error) from error
+            return state
+
+
+        def record_failure(settings: Settings, state: State, backup_fd: int, reason: str) -> State:
+            failed_at = time.time()
+            log(f"FAILED: {reason}. Next attempt at {local_clock(failed_at + settings.retry_seconds)}")
+            state = dataclasses.replace(state, last_failure=reason, last_failure_at=failed_at)
+            try:
+                save_state(backup_fd, state)
+            except OSError as error:
+                log(
+                    f"STATE: state.json could not be saved either ({error.strerror}); the failure is remembered "
+                    "only until this container restarts"
+                )
+            return state
+
+
+        def run_once(
+            settings: Settings, state: State, source_fd: int, backup_fd: int, deadline: Deadline, healthy: bool
+        ) -> State:
+            """Takes one snapshot, then updates streaks and holds and prunes.
+
+            Returns the new state. A failure is logged and recorded in it, never raised:
+            the loop then retries after RETRY_SECONDS and reports unhealthy meanwhile.
+            """
+            progress = run_progress(settings, deadline, time.time(), healthy)
+            try:
+                return take_snapshot(settings, state, source_fd, backup_fd, progress)
+            except RunFailed as failed:
+                reason = str(failed)
+            except Exception as error:  # noqa: BLE001 - a bug, see below
+                # A bug. Recorded like any failure, it keeps the retry an hour away and
+                # the container unhealthy, instead of a restart loop that copies the
+                # whole folder again every minute.
+                reason = f"unexpected error {error!r}; this is a bug in the config-backup script"
+            return record_failure(settings, state, backup_fd, reason)
+
+
+        def same_filesystem(source_fd: int, backup_fd: int) -> bool:
+            # Proves a different filesystem, not a different physical disk.
+            return os.fstat(source_fd).st_dev == os.fstat(backup_fd).st_dev
+
+
+        class Service:
+            """The loop: checks health every POLL_SECONDS and takes a snapshot when one is due."""
+
+            def __init__(self, settings: Settings, started: float, source_fd: int, backup_fd: int) -> None:
+                self.settings = settings
+                self.started = started
+                self.source_fd = source_fd
+                self.backup_fd = backup_fd
+                self.state = load_state(backup_fd)
+                self.deadline = Deadline()
+                self.announcer = Announcer()
+                # A redeploy restarts every app at once; let them settle before copying.
+                self.next_attempt = started + settings.startup_delay_seconds
+
+            def poll(self) -> None:
+                now = time.time()
+                try:
+                    names = list_snapshots(self.backup_fd)
+                    on_same_filesystem = same_filesystem(self.source_fd, self.backup_fd)
+                except OSError as error:
+                    self.announcer.report([f"the backup folder cannot be read ({error.strerror}). Check that disk"], now)
+                    return
+                problems = health_problems(now, names, self.state, self.settings, on_same_filesystem, self.started)
+                self.announcer.report(problems, now)
+                if not problems:
+                    self.deadline.push(now + 3 * self.settings.poll_seconds)
+                if now >= self.next_attempt and is_due(now, names, self.settings):
+                    self.run(healthy=not problems)
+
+            def run(self, healthy: bool) -> None:
+                self.state = run_once(self.settings, self.state, self.source_fd, self.backup_fd, self.deadline, healthy)
+                if self.state.last_failure:
+                    self.next_attempt = time.time() + self.settings.retry_seconds
+
+
+        def serve(settings: Settings, started: float) -> None:
+            source_fd = os.open(SOURCE, FOLDER_FLAGS)
+            backup_fd = os.open(BACKUP, FOLDER_FLAGS)
+            log(
+                f"ENABLED: the config folder is copied into {settings.root} every day after "
+                f"{settings.hour:02}:{settings.minute:02} local time, keeping {settings.keep_daily} daily and "
+                f"{settings.keep_weekly} weekly snapshots. A snapshot that is due waits "
+                f"{settings.startup_delay_seconds // 60} minutes after a start"
+            )
+            service = Service(settings, started, source_fd, backup_fd)
+            while True:
+                try:
+                    service.poll()
+                except Exception as error:  # noqa: BLE001 - a bug, see below
+                    # Keep running on a bug: the deadline stops moving, so the container
+                    # turns unhealthy with this line as the reason.
+                    service.announcer.report(
+                        [f"unexpected error {error!r}; this is a bug in the config-backup script"], time.time()
+                    )
+                time.sleep(settings.poll_seconds)
+
+
         def idle_unhealthy(message: str) -> None:
             # Never pushes the deadline, so the container reports unhealthy until
             # the cause is fixed and the container recreated.
@@ -1825,15 +2147,16 @@ services:
 
 
         def start() -> None:
+            started = time.time()
             try:
                 settings = parse_settings(os.environ)
             except SettingsError as error:
                 idle_unhealthy(f"SETTINGS: {error}")
                 return
-            if not settings.enabled:
+            if settings.enabled:
+                serve(settings, started)
+            else:
                 idle_disabled(settings)
-                return
-            idle_unhealthy("NOT READY: this build does not take snapshots yet; no backup is being made")
 
 
         def request_stop(signal_number: int, _frame: object) -> None:

@@ -21,10 +21,12 @@ throwaway container with the service's own flags:
 """
 
 import calendar
+import dataclasses
 import errno
 import os
 import pathlib
 import re
+import signal
 import stat
 import tempfile
 import time
@@ -1066,6 +1068,358 @@ class StateFile(SnapshotCase):
             self.at_backup(self.script.save_state, self.script.State(last_failure="newer"))
         self.script.os = os
         self.assertEqual(self.load(), old)
+
+
+class Clock:
+    """A settable stand-in for time.time."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class Health(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+        self.settings = self.script.parse_settings(enabled_environment())
+        self.now = local("2026-12-03 12:00:00")
+
+    def problems(self, names=("2026-12-03_053000",), state=None, same_filesystem=False, started=None, settings=None):
+        return self.script.health_problems(
+            self.now,
+            list(names),
+            state or self.script.State(),
+            settings or self.settings,
+            same_filesystem,
+            self.now - 3600 if started is None else started,
+        )
+
+    def test_healthy_after_a_recent_snapshot(self):
+        self.assertEqual(self.problems(), [])
+        # 30.5 hours old: still inside the 36 hours.
+        self.assertEqual(self.problems(names=["2026-12-02_053000"]), [])
+
+    def test_overdue_when_the_newest_snapshot_is_older_than_the_limit(self):
+        problems = self.problems(names=["2026-12-01_053000"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("2026-12-01_053000", problems[0])
+        self.assertIn("36 hours", problems[0])
+
+    def test_no_snapshot_yet_is_only_a_problem_once_the_limit_has_passed_since_start(self):
+        self.assertEqual(self.problems(names=[], started=self.now - 3600), [])
+        problems = self.problems(names=[], started=self.now - 129_601)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("no snapshot", problems[0])
+
+    def test_failed_run_stays_a_problem_until_one_succeeds(self):
+        state = self.script.State(last_failure="copying app/db failed: disk full", last_failure_at=self.now - 60)
+        problems = self.problems(state=state)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("copying app/db failed: disk full", problems[0])
+
+    def test_backup_on_the_same_filesystem(self):
+        problems = self.problems(same_filesystem=True)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("CONFIG_BACKUP_ROOT", problems[0])
+
+    def test_folder_unsettled_in_three_runs_in_a_row(self):
+        state = self.script.State(unsettled_streaks={"app": 3, "media": 2})
+        problems = self.problems(state=state)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("app", problems[0])
+        self.assertEqual(self.problems(state=self.script.State(unsettled_streaks={"app": 0})), [])
+
+    def test_whole_tree_shrink_alerts_until_its_time_runs_out(self):
+        state = self.script.State(whole_tree_shrink_until=self.now + 60, last_full_snapshot="2026-12-02_053000")
+        problems = self.problems(state=state)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("2026-12-02_053000", problems[0])
+        expired = dataclasses.replace(state, whole_tree_shrink_until=self.now - 1)
+        self.assertEqual(self.problems(state=expired), [])
+
+    def test_clock_behind_the_newest_snapshot(self):
+        # Nothing runs while the clock is behind, so that must not look healthy.
+        problems = self.problems(names=["2026-12-04_053000"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("clock", problems[0])
+
+    def test_disabled_is_never_a_problem(self):
+        settings = self.script.parse_settings(compose_environment())
+        state = self.script.State(last_failure="x", unsettled_streaks={"app": 9})
+        self.assertEqual(self.problems([], state, True, self.now - 10**7, settings), [])
+
+    def test_a_problem_reads_the_same_on_every_poll(self):
+        # Logging once per problem, and again once a day, relies on this.
+        state = self.script.State(
+            last_failure="x", unsettled_streaks={"app": 3}, whole_tree_shrink_until=self.now + 7200
+        )
+        first = self.problems(names=["2026-12-01_053000"], state=state, same_filesystem=True)
+        self.now += 3600
+        self.assertEqual(self.problems(names=["2026-12-01_053000"], state=state, same_filesystem=True), first)
+
+
+class RunCase(SnapshotCase):
+    """A snapshot case with a fake clock and a deadline file of its own."""
+
+    START = "2026-12-03 05:30:00"
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock(local(self.START))
+        self.script.time = Patched(time, time=self.clock, sleep=self.sleeps.append)
+        self.script.HEALTH_FILE = os.path.join(self.temporary.name, "healthy-until")
+
+    def deadline_value(self):
+        with open(self.script.HEALTH_FILE) as deadline_file:
+            return int(deadline_file.read())
+
+    def lines(self, prefix):
+        return [message for message in self.script.messages if message.startswith(prefix)]
+
+
+class RunOnce(RunCase):
+    def setUp(self):
+        super().setUp()
+        self.deadline = self.script.Deadline()
+        self.state = self.script.State()
+
+    def run_once(self, healthy=True):
+        source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.state = self.script.run_once(self.settings, self.state, source_fd, backup_fd, self.deadline, healthy)
+        finally:
+            os.close(source_fd)
+            os.close(backup_fd)
+
+    def test_a_run_publishes_and_saves_its_state(self):
+        self.rich_tree()
+        self.run_once()
+        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+        self.assertEqual(self.state.last_failure, "")
+        self.assertEqual(self.at_backup(self.script.load_state), self.state)
+        self.assertEqual(len(self.lines("PUBLISHED")), 1)
+
+    def test_backup_folder_is_made_private_and_leftovers_are_removed_first(self):
+        os.chmod(self.backup, 0o755)
+        os.makedirs(self.partial(b"stale"))
+        os.makedirs(os.path.join(self.backup, b".trash", b"old"))
+        self.rich_tree()
+        self.run_once()
+        self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o700)
+        self.assertFalse(os.path.lexists(self.partial()))
+        self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
+        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+
+    def test_failure_is_recorded_then_cleared_by_the_next_success(self):
+        self.run_once()  # the source is still empty
+        self.assertIn("empty", self.state.last_failure)
+        self.assertEqual(self.snapshots(), [])
+        self.assertEqual(self.at_backup(self.script.load_state).last_failure, self.state.last_failure)
+        self.assertEqual(len(self.lines("FAILED")), 1)
+        self.rich_tree()
+        self.clock.advance(3600)
+        self.run_once()
+        self.assertEqual(self.state.last_failure, "")
+        self.assertEqual(self.snapshots(), ["2026-12-03_063000"])
+
+    def test_a_bug_is_recorded_as_a_failure_instead_of_escaping(self):
+        self.rich_tree()
+
+        def broken(*args):
+            raise ZeroDivisionError("division by zero")
+
+        self.script.build_snapshot = broken
+        self.run_once()
+        self.assertIn("ZeroDivisionError", self.state.last_failure)
+        self.assertIn("bug", self.state.last_failure)
+
+    def test_unsettled_streaks_count_runs_in_a_row_and_reset(self):
+        self.rich_tree()
+        build = self.script.build_snapshot
+        unsettled = [["app"], ["app"], []]
+
+        def build_with_unsettled(*args):
+            return dataclasses.replace(build(*args), unsettled=unsettled.pop(0))
+
+        self.script.build_snapshot = build_with_unsettled
+        streaks = []
+        for _ in range(3):
+            self.run_once()
+            streaks.append(self.state.unsettled_streaks)
+            self.clock.advance(86400)
+        self.assertEqual(streaks, [{"app": 1}, {"app": 2}, {}])
+
+    def test_shrink_holds_the_previous_snapshot_until_the_hold_runs_out(self):
+        self.settings = self.script.parse_settings(
+            enabled_environment(
+                MIN_FREE_MB="1",
+                SHRINK_MIN_ENTRIES="5",
+                KEEP_DAILY="1",
+                KEEP_WEEKLY="1",
+                HOLD_SECONDS=str(3 * 86400),
+                SHRINK_ALERT_SECONDS=str(2 * 86400),
+            )
+        )
+        for number in range(10):
+            self.write(b"app/file-%d" % number)
+        self.write(b"other/kept.txt")
+        self.age()
+        first = "2026-12-03_053000"
+        self.run_once()
+        for number in range(8):
+            os.unlink(self.source_path(b"app/file-%d" % number))
+        self.clock.advance(86400)
+        self.run_once()
+        self.assertIn(first, self.state.holds)
+        self.assertEqual(self.state.last_full_snapshot, first)
+        self.assertEqual(len(self.lines("HELD")), 1)
+        self.clock.advance(86400)
+        self.run_once()
+        # 2026-12-04 went (only one daily and one weekly are kept); the held one stays.
+        self.assertEqual(self.snapshots(), [first, "2026-12-05_053000"])
+        self.clock.advance(3 * 86400)
+        self.run_once()
+        self.assertEqual(self.snapshots(), ["2026-12-08_053000"])
+        self.assertEqual(self.state.holds, {})
+
+    def test_a_hung_copy_lets_the_deadline_lapse(self):
+        self.rich_tree()
+        self.deadline.push(self.clock() + 180)
+
+        def hung(*args):
+            self.clock.advance(2 * 3600)  # no progress reported all that time
+            raise self.script.RunFailed("stand-in for a copy that never came back")
+
+        self.script.build_snapshot = hung
+        self.run_once()
+        self.assertLess(self.deadline_value(), self.clock())
+
+    def test_progress_moves_the_deadline_but_never_past_the_run_limit(self):
+        self.rich_tree()
+        start = self.clock()
+        seen = []
+
+        def slow(settings, source_fd, backup_fd, previous, progress, now):
+            for elapsed in (5400, 10800, 21500):
+                self.clock.now = start + elapsed
+                progress()
+                seen.append(self.deadline_value() - start)
+            self.clock.now = start + 21601
+            progress()
+
+        self.script.build_snapshot = slow
+        self.run_once()
+        self.assertEqual(seen, [5400 + 180, 10800 + 180, 21600])
+        self.assertIn("MAX_RUN_SECONDS", self.state.last_failure)
+
+    def test_progress_does_not_report_healthy_when_a_problem_was_present(self):
+        self.rich_tree()
+        self.run_once(healthy=False)
+        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+        self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
+
+
+class Loop(RunCase):
+    START = "2026-12-03 04:00:00"
+
+    def setUp(self):
+        super().setUp()
+        self.rich_tree()
+        self.script.same_filesystem = lambda source_fd, backup_fd: False
+        self.source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        self.backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
+        self.service = self.script.Service(self.settings, self.clock(), self.source_fd, self.backup_fd)
+
+    def tearDown(self):
+        os.close(self.source_fd)
+        os.close(self.backup_fd)
+        super().tearDown()
+
+    def poll(self, after=60, times=1):
+        for _ in range(times):
+            self.clock.advance(after)
+            self.service.poll()
+
+    def test_the_first_run_waits_for_the_startup_delay(self):
+        self.poll(after=0)
+        self.poll(after=899)
+        self.assertEqual(self.snapshots(), [])
+        self.poll(after=1)
+        self.assertEqual(self.snapshots(), ["2026-12-03_041500"])
+
+    def test_after_a_failure_the_next_attempt_waits_the_retry_time(self):
+        attempts = []
+
+        def failing(*args):
+            attempts.append(self.clock())
+            raise self.script.RunFailed("the disk is full")
+
+        self.script.build_snapshot = failing
+        self.poll(after=900)
+        self.poll(times=59)
+        self.assertEqual(len(attempts), 1)
+        self.poll()
+        self.assertEqual(attempts, [attempts[0], attempts[0] + 3600])
+
+    def test_the_deadline_moves_only_while_nothing_is_wrong(self):
+        self.poll(after=900)
+        self.assertGreaterEqual(self.deadline_value(), self.clock() + 180)
+        self.service.state = dataclasses.replace(self.service.state, last_failure="the disk is full")
+        before = self.deadline_value()
+        self.poll(times=10)
+        self.assertEqual(self.deadline_value(), before)
+        self.assertLess(self.deadline_value(), self.clock())
+
+    def test_runs_on_the_same_filesystem_but_reports_unhealthy(self):
+        self.script.same_filesystem = lambda source_fd, backup_fd: True
+        self.poll(after=900)
+        self.assertEqual(self.snapshots(), ["2026-12-03_041500"])
+        self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
+        self.assertEqual(len(self.lines("UNHEALTHY")), 1)
+
+    def test_a_problem_is_logged_once_then_daily_and_its_end_is_logged(self):
+        self.script.same_filesystem = lambda source_fd, backup_fd: True
+        self.poll(after=0)
+        self.poll(after=3600, times=23)
+        self.assertEqual(len(self.lines("UNHEALTHY")), 1)
+        self.poll(after=3600)
+        self.assertEqual(len(self.lines("UNHEALTHY")), 2)
+        self.script.same_filesystem = lambda source_fd, backup_fd: False
+        self.poll(times=3)
+        self.assertEqual(len(self.lines("HEALTHY")), 1)
+
+    def test_an_unreadable_backup_folder_is_unhealthy_not_fatal(self):
+        def unreadable(backup_fd):
+            raise OSError(errno.EIO, "Input/output error")
+
+        self.script.list_snapshots = unreadable
+        self.poll(after=900, times=3)
+        self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
+        self.assertEqual(len(self.lines("UNHEALTHY")), 1)
+        self.assertIn("backup", self.lines("UNHEALTHY")[0])
+
+
+class Stopping(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+        # The handlers must not be installed in the test process itself.
+        self.script.signal = Patched(signal, signal=lambda *args: None)
+
+    def test_sigterm_raises_so_a_run_stops_at_once(self):
+        with self.assertRaises(self.script.Stopped):
+            self.script.request_stop(signal.SIGTERM, None)
+
+    def test_main_reports_the_stop_and_returns(self):
+        self.script.start = lambda: self.script.request_stop(signal.SIGTERM, None)
+        self.script.main()
+        self.assertTrue(self.script.messages[-1].startswith("STOPPED"))
+        self.assertIn("SIGTERM", self.script.messages[-1])
 
 
 class Idle(unittest.TestCase):
