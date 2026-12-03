@@ -2182,6 +2182,33 @@ class Loop(RunCase):
         self.poll()
         self.assertGreater(self.deadline_value(), self.clock(), "healthy")
 
+    def test_a_refused_folder_is_unhealthy_from_the_first_poll_until_it_is_fixed(self):
+        notes = self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")
+        self.restart()
+        self.poll(after=0)
+        refused = [line for line in self.lines("UNHEALTHY") if "did not make" in line]
+        self.assertEqual(len(refused), 1, "logged at the first poll")
+        self.assertFalse(os.path.exists(self.script.HEALTH_FILE), "never reported healthy")
+        self.poll(after=900)
+        self.assertEqual(len(self.lines("FAILED")), 1)
+        self.assertEqual(len(self.lines("UNHEALTHY")), 1, "the failed run repeats the same cause; logged once")
+        self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
+        os.unlink(notes)
+        self.poll()
+        self.assertEqual(len(self.snapshots()), 1, "tried at once when the folder is fixed")
+        self.poll()
+        self.assertGreater(self.deadline_value(), self.clock())
+
+    def test_a_config_folder_mounted_from_a_snapshot_is_unhealthy_from_the_first_poll(self):
+        self.poll(after=900)
+        live = os.open(self.snapshot(self.snapshots()[0]), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.service = self.script.Service(self.settings, self.clock(), live, self.backup_fd)
+            self.poll(after=0)
+        finally:
+            os.close(live)
+        self.assertTrue(any("never used as the live config folder" in line for line in self.lines("UNHEALTHY")))
+
     def test_an_unfinished_run_in_a_folder_that_is_not_ours_writes_nothing_at_start(self):
         self.at_backup(self.script.save_state, self.script.State(run_started=self.clock() - 60))
         self.write_at(os.path.join(self.backup, b"notes.txt"), b"someone else's")

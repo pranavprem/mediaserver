@@ -2103,7 +2103,13 @@ services:
 
 
         def health_problems(
-            now: float, names: list[str], state: State, settings: Settings, same_filesystem: bool, started: float
+            now: float,
+            names: list[str],
+            state: State,
+            settings: Settings,
+            same_filesystem: bool,
+            started: float,
+            refusal: str | None = None,
         ) -> list[str]:
             """Why the config folder is not protected right now; empty when it is.
 
@@ -2114,8 +2120,11 @@ services:
             if not settings.enabled:
                 return []
             freshness = freshness_problem(now, names, settings, started)
-            problems = [freshness] if freshness else []
-            if state.last_failure:
+            problems = [refusal] if refusal else []
+            if freshness:
+                problems.append(freshness)
+            # A run refused for the same reason would only repeat it.
+            if state.last_failure and state.last_failure != refusal:
                 problems.append(f"the last run failed and none has succeeded since: {state.last_failure}")
             if same_filesystem:
                 problems.append(
@@ -2522,6 +2531,15 @@ services:
             return record_failure(settings, keeper, reason)
 
 
+        def folder_refusal(backup_fd: int, source_fd: int) -> str | None:
+            """Why check_dedicated refuses the backup folder now, or None; it only reads."""
+            try:
+                check_dedicated(backup_fd, source_fd)
+            except ForeignFolder as refused:
+                return str(refused)
+            return None
+
+
         def allow_deep_folders() -> None:
             """Lets the walk follow folders down to MAX_FOLDER_DEPTH levels.
 
@@ -2560,16 +2578,27 @@ services:
                     self.state, failed = settle_unfinished_run(settings, self.state, backup_fd, source_fd)
                     if failed:
                         self.next_attempt = time.monotonic() + settings.retry_seconds
+                self.refusal: str | None = None
 
             def poll(self) -> None:
                 now = time.time()
                 try:
                     names = list_snapshots(self.backup_fd)
                     on_same_filesystem = same_filesystem(self.source_fd, self.backup_fd)
+                    # Checked on every poll, so a refused folder is unhealthy from the first
+                    # health check, not only after the first run fails.
+                    refusal = folder_refusal(self.backup_fd, self.source_fd)
                 except OSError as error:
                     self.announcer.report([f"the backup folder cannot be read ({error.strerror}). Check that disk"], now)
                     return
-                problems = health_problems(now, names, self.state, self.settings, on_same_filesystem, self.started)
+                except RunFailed as error:
+                    self.announcer.report([str(error)], now)
+                    return
+                if self.refusal and not refusal:
+                    # Fixed: try at once rather than an hour after the last refusal.
+                    self.next_attempt = time.monotonic()
+                self.refusal = refusal
+                problems = health_problems(now, names, self.state, self.settings, on_same_filesystem, self.started, refusal)
                 self.announcer.report(problems, now)
                 if not problems:
                     self.deadline.push(now + 3 * self.settings.poll_seconds)
