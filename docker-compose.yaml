@@ -569,6 +569,333 @@ services:
         if __name__ == "__main__":
             main()
 
+  # ─── Config snapshots ───
+  # Every night copies the whole config folder (CONFIG_ROOT) into a dated
+  # snapshot under CONFIG_BACKUP_ROOT, which belongs on a different disk.
+  # Files unchanged since the previous snapshot are hardlinked to it, so each
+  # night costs only what changed. Keeps 7 daily and 4 weekly snapshots. The
+  # apps keep running during the copy; the README section "Config snapshots"
+  # explains what that means for live databases and how to restore.
+  #
+  # Idles (healthy, copies nothing) while CONFIG_BACKUP_ROOT is empty. Set it
+  # to an absolute host path: a bare word makes Compose reject the whole file.
+  #
+  # Runs as root because the config folder holds files of many owners that
+  # only their owner can read, and a restorable copy keeps every owner and
+  # mode. Every capability is dropped except the four that needs:
+  # DAC_OVERRIDE (read and delete other users' files), CHOWN (set owners),
+  # FOWNER (set modes and times on, and hardlink, files it does not own) and
+  # FSETID (keep set-id bits, which are otherwise dropped without an error).
+  # It has no network, a read-only root filesystem and no Docker socket, and
+  # the config folder is mounted read-only. It can read every secret in there.
+  config-backup:
+    image: python:3.13-alpine
+    container_name: config-backup
+    user: "0:0"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+      - FSETID
+    network_mode: none
+    mem_limit: 512m
+    pids_limit: 64
+    environment:
+      # The host path again, as text, so the script can refuse a relative one
+      # (Compose would mount it inside the deploy checkout). Empty: disabled.
+      - BACKUP_ROOT_SETTING=${CONFIG_BACKUP_ROOT:-}
+      # Local time of day (HH:MM) after which the night's snapshot is due.
+      - BACKUP_TIME=${CONFIG_BACKUP_TIME:-05:30}
+      - TZ=${TZ}
+      - KEEP_DAILY=7
+      # The newest snapshot of each of this many most recent ISO weeks.
+      - KEEP_WEEKLY=4
+      # Walks over a folder after its copy, looking for changes made meanwhile.
+      - SETTLE_PASSES=5
+      # A file only counts as unchanged during its copy if its modification
+      # time is at least this far from the start of the read (git's
+      # racy-clean rule: a coarse clock can hide a write in the same tick).
+      - RACY_SECONDS=2
+      - MAX_RUN_SECONDS=21600
+      # Unhealthy when the newest snapshot is older than this (36 hours).
+      - MAX_AGE_SECONDS=129600
+      - RETRY_SECONDS=3600
+      # A redeploy restarts every app at once; let them settle first.
+      - STARTUP_DELAY_SECONDS=900
+      - POLL_SECONDS=60
+      # A drop of more than this share of entries or bytes since the previous
+      # snapshot holds that snapshot for HOLD_SECONDS (30 days). For the whole
+      # tree, the container also reports unhealthy for SHRINK_ALERT_SECONDS.
+      - SHRINK_PERCENT=50
+      # Top-level folders with fewer entries than this are not shrink-checked.
+      - SHRINK_MIN_ENTRIES=50
+      - HOLD_SECONDS=2592000
+      - SHRINK_ALERT_SECONDS=604800
+      # Unhealthy once the same folder changed throughout this many runs in a row.
+      - UNSETTLED_ALERT_RUNS=3
+      # The run fails if free space on the backup disk drops below this.
+      - MIN_FREE_MB=2048
+    volumes:
+      - ${CONFIG_ROOT}:/source:ro
+      - ${CONFIG_BACKUP_ROOT:-config-backup}:/backup
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      # The script keeps pushing this deadline forward while nothing is wrong,
+      # and during a run whenever the copy makes progress. It lapses when the
+      # script stops, a run stalls, or one of the problems the log names
+      # (overdue, failed, same disk, unsettled, shrunk, bad setting) is present.
+      test: ["CMD-SHELL", "[ \"$$(date +%s)\" -lt \"$$(cat /tmp/healthy-until)\" ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 1
+      start_period: 60s
+    # Inline because Portainer deploys this file alone; tests/config-backup
+    # runs it. Standard library only, and no dollar signs (Compose would read
+    # them as variables).
+    entrypoint: ["python3", "-u", "-c"]
+    command:
+      - |
+        import dataclasses
+        import os
+        import re
+        import signal
+        import time
+        from collections.abc import Mapping
+
+        HEALTH_FILE = "/tmp/healthy-until"
+        NAME_FORMAT = "%Y-%m-%d_%H%M%S"
+        DAY_SECONDS = 86400
+        TIME_OF_DAY = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
+        WHOLE_NUMBER = re.compile(r"[0-9]+")
+        NUMBER_SETTINGS = (
+            "KEEP_DAILY",
+            "KEEP_WEEKLY",
+            "SETTLE_PASSES",
+            "RACY_SECONDS",
+            "MAX_RUN_SECONDS",
+            "MAX_AGE_SECONDS",
+            "RETRY_SECONDS",
+            "STARTUP_DELAY_SECONDS",
+            "POLL_SECONDS",
+            "SHRINK_PERCENT",
+            "SHRINK_MIN_ENTRIES",
+            "HOLD_SECONDS",
+            "SHRINK_ALERT_SECONDS",
+            "UNSETTLED_ALERT_RUNS",
+            "MIN_FREE_MB",
+        )
+
+
+        class SettingsError(Exception):
+            """A setting in the service's environment is missing or invalid."""
+
+
+        class Stopped(BaseException):
+            """SIGTERM or SIGINT arrived.
+
+            Raised from the signal handler so that a run stops at once instead of
+            being killed mid-step later; whatever it leaves behind is removed at
+            the next start.
+            """
+
+
+        @dataclasses.dataclass(frozen=True)
+        class Settings:
+            root: str
+            hour: int
+            minute: int
+            keep_daily: int
+            keep_weekly: int
+            settle_passes: int
+            racy_seconds: int
+            max_run_seconds: int
+            max_age_seconds: int
+            retry_seconds: int
+            startup_delay_seconds: int
+            poll_seconds: int
+            shrink_percent: int
+            shrink_min_entries: int
+            hold_seconds: int
+            shrink_alert_seconds: int
+            unsettled_alert_runs: int
+            min_free_mb: int
+
+            @property
+            def enabled(self) -> bool:
+                return self.root != ""
+
+
+        def log(message: str) -> None:
+            print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, flush=True)
+
+
+        def setting(environ: Mapping[str, str], key: str) -> str:
+            try:
+                return environ[key]
+            except KeyError:
+                raise SettingsError(
+                    f"{key} is missing from the config-backup environment. "
+                    "Restore the service definition from the repository's docker-compose.yaml"
+                ) from None
+
+
+        def parse_number(environ: Mapping[str, str], key: str) -> int:
+            value = setting(environ, key)
+            if not WHOLE_NUMBER.fullmatch(value) or int(value) == 0:
+                raise SettingsError(
+                    f"{key} is {value!r}; it must be a whole number greater than 0. "
+                    "Fix it in the config-backup environment in docker-compose.yaml"
+                )
+            return int(value)
+
+
+        def parse_settings(environ: Mapping[str, str]) -> Settings:
+            root = setting(environ, "BACKUP_ROOT_SETTING")
+            if root and not root.startswith("/"):
+                raise SettingsError(
+                    f"CONFIG_BACKUP_ROOT is {root!r}, which is not an absolute path. Docker puts a "
+                    "relative path inside the deploy's checkout, not on the disk you meant. Set it to "
+                    "an absolute path such as /path/to/config-snapshots, or empty it to turn snapshots off, "
+                    "and redeploy"
+                )
+            time_of_day = TIME_OF_DAY.fullmatch(setting(environ, "BACKUP_TIME"))
+            if time_of_day is None:
+                raise SettingsError(
+                    f"CONFIG_BACKUP_TIME is {environ['BACKUP_TIME']!r}; it must be a local time of day "
+                    "written HH:MM, for example 05:30. Fix it in the stack environment and redeploy"
+                )
+            numbers = {key.lower(): parse_number(environ, key) for key in NUMBER_SETTINGS}
+            return Settings(root=root, hour=int(time_of_day[1]), minute=int(time_of_day[2]), **numbers)
+
+
+        def snapshot_name(moment: float) -> str:
+            return time.strftime(NAME_FORMAT, time.localtime(moment))
+
+
+        def snapshot_time(name: str) -> float | None:
+            """When a snapshot was taken, read from its name; None for any other name."""
+            try:
+                parsed = time.strptime(name, NAME_FORMAT)
+            except ValueError:
+                return None
+            # strptime also takes unpadded numbers; only names this script writes count.
+            if time.strftime(NAME_FORMAT, parsed) != name:
+                return None
+            return time.mktime(parsed)
+
+
+        def local_time(year: int, month: int, day: int, hour: int, minute: int) -> float:
+            # isdst -1 lets the C library work out summer or standard time for that
+            # date; mktime also rolls day 0 over to the end of the month before.
+            return time.mktime((year, month, day, hour, minute, 0, 0, 0, -1))
+
+
+        def last_scheduled(now: float, hour: int, minute: int) -> float:
+            """The most recent moment, at or before now, when the local clock read hour:minute."""
+            today = time.localtime(now)
+            scheduled = local_time(today.tm_year, today.tm_mon, today.tm_mday, hour, minute)
+            if scheduled > now:
+                scheduled = local_time(today.tm_year, today.tm_mon, today.tm_mday - 1, hour, minute)
+            return scheduled
+
+
+        def is_due(now: float, names: list[str], settings: Settings) -> bool:
+            if not names:
+                return True
+            newest = snapshot_time(names[-1])
+            if newest > now:
+                # The clock was set back (time sync after a boot). Wait for it to pass
+                # the newest snapshot rather than take one that would sort before it.
+                return False
+            return newest < last_scheduled(now, settings.hour, settings.minute)
+
+
+        def next_name(now: float, names: list[str]) -> str:
+            """A name for a snapshot taken now that is new and sorts after every existing one."""
+            moment = int(now)
+            if names:
+                moment = max(moment, int(snapshot_time(names[-1])) + 1)
+            name = snapshot_name(moment)
+            # In the hour that repeats when clocks go back, local names repeat too.
+            while names and name <= names[-1]:
+                moment += 1
+                name = snapshot_name(moment)
+            return name
+
+
+        class Deadline:
+            """The moment until which the healthcheck passes, kept in HEALTH_FILE."""
+
+            def __init__(self) -> None:
+                self.written: int | None = None
+
+            def push(self, until: float) -> None:
+                value = int(until)
+                if value == self.written:
+                    return
+                # Written aside and renamed, so the healthcheck never reads half a number.
+                partial = HEALTH_FILE + ".tmp"
+                with open(partial, "w") as deadline_file:
+                    deadline_file.write(str(value))
+                os.replace(partial, HEALTH_FILE)
+                self.written = value
+
+
+        def idle_unhealthy(message: str) -> None:
+            # Never pushes the deadline, so the container reports unhealthy until
+            # the cause is fixed and the container recreated.
+            while True:
+                log(message)
+                time.sleep(DAY_SECONDS)
+
+
+        def idle_disabled(settings: Settings) -> None:
+            log(
+                "DISABLED: CONFIG_BACKUP_ROOT is empty, so no snapshots are taken. To turn them on, "
+                "set it in the stack environment to an absolute path on a different disk from "
+                "CONFIG_ROOT and redeploy"
+            )
+            deadline = Deadline()
+            while True:
+                deadline.push(time.time() + 3 * settings.poll_seconds)
+                time.sleep(settings.poll_seconds)
+
+
+        def start() -> None:
+            try:
+                settings = parse_settings(os.environ)
+            except SettingsError as error:
+                idle_unhealthy(f"SETTINGS: {error}")
+                return
+            if not settings.enabled:
+                idle_disabled(settings)
+                return
+            idle_unhealthy("NOT READY: this build does not take snapshots yet; no backup is being made")
+
+
+        def request_stop(signal_number: int, _frame: object) -> None:
+            raise Stopped(signal.Signals(signal_number).name)
+
+
+        def main() -> None:
+            signal.signal(signal.SIGTERM, request_stop)
+            signal.signal(signal.SIGINT, request_stop)
+            try:
+                start()
+            except Stopped as stop:
+                log(f"STOPPED: received {stop}; a run cut short is cleaned up at the next start")
+
+
+        if __name__ == "__main__":
+            main()
+
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared
@@ -1447,6 +1774,7 @@ services:
 # │  monitoring - Prometheus, Grafana, cAdvisor, Dozzle                          │
 # │  socket-proxy - Dozzle <-> docker-socket-proxy only; no route out            │
 # │  healer-proxy - gluetun-healer <-> its two Docker proxies only; no route out │
+# │  (none)     - config-backup has no network at all                            │
 # ╰──────────────────────────────────────────────────────────────────────────────╯
 
 networks:
@@ -1485,3 +1813,6 @@ networks:
 volumes:
   prometheus-data:
   grafana-data:
+  # Where config-backup keeps snapshots while CONFIG_BACKUP_ROOT is empty;
+  # it stays empty then, because the service idles.
+  config-backup:
