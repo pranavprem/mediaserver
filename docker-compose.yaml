@@ -869,13 +869,41 @@ services:
             # whole tree, that lost more than SHRINK_PERCENT of their entries or bytes.
             shrunk_folders: list[str] = dataclasses.field(default_factory=list)
             whole_tree_shrunk: bool = False
+            # Names hardlinked to a file in another top-level folder that changed after
+            # that folder was copied, so stored as separate files.
+            split_hardlinks: int = 0
 
             def to_json(self) -> str:
                 return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
 
             @classmethod
             def from_json(cls, text: str) -> "RunSummary":
-                return cls(**json.loads(text))
+                summary = cls(**known_fields(cls, json.loads(text)))
+                if not summary.well_formed():
+                    raise ValueError("a field has the wrong type")
+                return summary
+
+            def well_formed(self) -> bool:
+                counts = (
+                    self.entries,
+                    self.bytes,
+                    self.copied_files,
+                    self.linked_files,
+                    self.skipped_special,
+                    self.split_hardlinks,
+                )
+                return (
+                    all(isinstance(count, int) for count in counts)
+                    and isinstance(self.folders, dict)
+                    and all(
+                        isinstance(name, str) and mapping_of(folder, int) and {"entries", "bytes"} <= folder.keys()
+                        for name, folder in self.folders.items()
+                    )
+                    and all(list_of(names, str) for names in (self.unsettled, self.left_out, self.shrunk_folders))
+                    and isinstance(self.started, (int, float))
+                    and isinstance(self.seconds, (int, float))
+                    and isinstance(self.whole_tree_shrunk, bool)
+                )
 
 
         @dataclasses.dataclass(frozen=True)
@@ -913,7 +941,7 @@ services:
 
             @classmethod
             def from_json(cls, text: str) -> "State":
-                state = cls(**json.loads(text))
+                state = cls(**known_fields(cls, json.loads(text)))
                 if not state.well_formed():
                     raise ValueError("a field has the wrong type")
                 return state
@@ -929,6 +957,22 @@ services:
                     and isinstance(self.last_failure_at, numbers)
                     and isinstance(self.run_started, numbers)
                 )
+
+
+        def known_fields(cls: type, data: object) -> dict:
+            """The fields of a saved object that this version knows.
+
+            Others are ignored, so a rollback to an older compose file does not lose the
+            saved holds, and a field removed later does not make old summaries unreadable.
+            """
+            if not isinstance(data, dict):
+                raise TypeError("it is not a JSON object")
+            names = {field.name for field in dataclasses.fields(cls)}
+            return {key: value for key, value in data.items() if key in names}
+
+
+        def list_of(value: object, kind: type) -> bool:
+            return isinstance(value, list) and all(isinstance(item, kind) for item in value)
 
 
         def mapping_of(value: object, kinds: type | tuple[type, ...]) -> bool:
@@ -1249,6 +1293,8 @@ services:
                 self.copies: dict[tuple[int, int], tuple[tuple[bytes, ...], Entry]] = {}
                 self.unsettled: list[str] = []
                 self.left_out: list[str] = []
+                # Source paths stored apart from the other name of their file, and that name.
+                self.split_links: dict[tuple[bytes, ...], tuple[bytes, ...]] = {}
 
             def copy_all(self) -> Entry:
                 for name in listing(self.source_fd):
@@ -1262,9 +1308,21 @@ services:
                         )
                     elif not self.settle(name):
                         self.unsettled.append(os.fsdecode(name))
+                self.report_split_links()
                 # The root's own times change as top-level entries come and go.
                 self.root = dataclasses.replace(self.root, source=Recorded.of(os.fstat(self.source_fd)))
                 return self.root
+
+            def report_split_links(self) -> None:
+                if not self.split_links:
+                    return
+                path, other_path = next(iter(self.split_links.items()))
+                log(
+                    f"SPLIT: {len(self.split_links)} name(s) hardlinked to a file in another top-level folder are "
+                    "stored as separate files, each as it was when its folder was copied, because the file changed "
+                    f"after that folder was copied (for example {shown(path)} and {shown(other_path)}). The next "
+                    "quiet night joins them again"
+                )
 
             def settle(self, name: bytes) -> bool:
                 """Copies one top-level entry, then walks it again until nothing changed."""
@@ -1370,8 +1428,10 @@ services:
                     entry = dataclasses.replace(recorded, source=Recorded.of(current))
                     folder.children[name] = entry
                     target_child = os.open(name, FOLDER_FLAGS, dir_fd=target_fd)
-                    previous_child = None if previous_fd is None else open_folder(name, previous_fd)
+                    previous_child = None
                     try:
+                        if previous_fd is not None:
+                            previous_child = open_folder(name, previous_fd)
                         for child in sorted(set(listing(source_child)) | set(entry.children)):
                             redone += self.reconcile(entry, child, source_child, target_child, previous_child, path + (child,))
                     finally:
@@ -1447,7 +1507,13 @@ services:
                 if current.st_nlink < 2 or (current.st_dev, current.st_ino) not in self.copies:
                     return False
                 other_path, other = self.copies[(current.st_dev, current.st_ino)]
-                if self.lookup(other_path) is not other or not other.clean or not unchanged(other.source, current):
+                if self.lookup(other_path) is not other:
+                    return False
+                if not other.clean or not unchanged(other.source, current):
+                    if other_path[0] != path[0]:
+                        # The other name's top-level folder has settled and is not walked
+                        # again, so its copy stays as it was: this name gets its own.
+                        self.split_links[path] = other_path
                     return False
                 temporary = temporary_name()
                 parent_fd = open_path(self.partial_fd, other_path[:-1])
@@ -1653,6 +1719,7 @@ services:
                 folders=folders,
                 unsettled=builder.unsettled,
                 left_out=builder.left_out,
+                split_hardlinks=len(builder.split_links),
                 started=started,
                 seconds=seconds,
             )

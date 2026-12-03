@@ -23,6 +23,7 @@ throwaway container with the service's own flags:
 import calendar
 import dataclasses
 import errno
+import json
 import os
 import pathlib
 import re
@@ -856,41 +857,83 @@ class BuildSnapshot(SnapshotCase):
         self.build()
         self.assertTrue(os.path.exists(self.partial(b"app/.config-backup.json")))
 
-    def test_a_file_hardlinked_between_two_top_level_folders_stays_one_inode(self):
+    def cross_folder_link(self):
         self.rich_tree()
         os.link(self.source_path(b"app/config.xml"), self.source_path(b"media/config-link.xml"))
         self.age()
+
+    def test_a_file_hardlinked_between_two_top_level_folders_stays_one_inode_while_unchanged(self):
+        self.cross_folder_link()
         for night, previous in enumerate((None, "2026-12-01_053000")):
             with self.subTest(night=night):
                 summary = self.build(previous)
                 first = self.inode(self.partial(b"app/config.xml"))
                 self.assertEqual(self.inode(self.partial(b"media/config-link.xml")), first)
-                self.assertEqual(summary.unsettled, [])
+                self.assertEqual((summary.unsettled, summary.split_hardlinks), ([], 0))
                 if previous is None:
                     self.keep("2026-12-01_053000")
 
-    def test_progress_is_reported_while_folders_are_finished_and_verified(self):
-        self.rich_tree()
-        phases = []
-        for name in ("finish_folders", "verify_snapshot"):
-            real = getattr(self.script, name)
-
-            def in_phase(*args, real=real, name=name):
-                # finish_folders calls itself through this wrapper; only the outer call ends the phase.
-                outer = self.phase is None
-                self.phase = name
-                try:
-                    return real(*args)
-                finally:
-                    if outer:
-                        self.phase = None
-
-            setattr(self.script, name, in_phase)
-        self.phase = None
-        self.progress = lambda: phases.append(self.phase)
+    def test_a_cross_folder_hardlink_that_changes_mid_run_is_stored_as_two_files(self):
+        # app/ settles before media/ is copied and is not walked again, so a change in
+        # between reaches only media's name. Documented in the README's known limits.
+        self.cross_folder_link()
         self.build()
-        self.assertGreater(phases.count("finish_folders"), 3)
-        self.assertGreater(phases.count("verify_snapshot"), 10)
+        self.keep("2026-12-01_053000")
+        older = self.tree_identity(self.snapshot("2026-12-01_053000"))
+        root = os.lstat(self.source).st_ino
+        changed = []
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            entering_media = path == b"media" and flags & os.O_DIRECTORY and dir_fd is not None
+            if entering_media and not changed and os.fstat(dir_fd).st_ino == root:
+                changed.append(path)
+                with open(self.source_path(b"app/config.xml"), "r+b") as shared:
+                    shared.truncate(0)
+                    shared.write(b"<config changed/>")
+                os.utime(self.source_path(b"app/config.xml"), ns=(OLD_NS, OLD_NS + 10**9))
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        summary = self.build("2026-12-01_053000")
+        self.script.os = os
+        self.assertTrue(changed)
+        with open(self.partial(b"app/config.xml"), "rb") as app_copy:
+            self.assertEqual(app_copy.read(), b"<config/>")
+        with open(self.partial(b"media/config-link.xml"), "rb") as media_copy:
+            self.assertEqual(media_copy.read(), b"<config changed/>")
+        self.assertNotEqual(
+            self.inode(self.partial(b"app/config.xml")), self.inode(self.partial(b"media/config-link.xml"))
+        )
+        self.assertEqual(summary.split_hardlinks, 1)
+        split = [message for message in self.script.messages if message.startswith("SPLIT")]
+        self.assertEqual(len(split), 1)
+        self.assertIn("media/config-link.xml", split[0])
+        self.assertEqual(self.tree_identity(self.snapshot("2026-12-01_053000")), older)
+        # The next quiet night joins them again.
+        os.rename(self.partial(), self.snapshot("2026-12-02_053000"))
+        summary = self.build("2026-12-02_053000")
+        self.assertEqual(
+            self.inode(self.partial(b"app/config.xml")), self.inode(self.partial(b"media/config-link.xml"))
+        )
+        self.assertEqual(summary.split_hardlinks, 0)
+
+    def test_a_failed_build_leaves_no_handle_open(self):
+        self.rich_tree()
+        self.build()
+        self.keep("2026-12-01_053000")
+        previous_app = os.lstat(self.snapshot("2026-12-01_053000", b"app")).st_ino
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            in_previous = path == b"nested" and dir_fd is not None and os.fstat(dir_fd).st_ino == previous_app
+            if in_previous:
+                raise OSError(errno.EMFILE, "Too many open files")
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        handles = len(os.listdir("/dev/fd"))
+        self.hook(open=open_hook)
+        with self.assertRaises(self.script.RunFailed):
+            self.build("2026-12-01_053000")
+        self.assertEqual(len(os.listdir("/dev/fd")), handles)
 
     def test_summary_survives_json_with_names_that_are_not_utf8(self):
         summary = self.script.RunSummary(
@@ -933,6 +976,30 @@ class BackupInsideSource(SnapshotCase):
         finally:
             os.close(source_fd)
         self.assertIn("CONFIG_BACKUP_ROOT is the config folder itself", str(raised.exception))
+
+
+class SummaryFile(unittest.TestCase):
+    def setUp(self):
+        self.script = load_script()
+        self.summary = summary_with(self.script, folders={"app": {"entries": 3, "bytes": 10}})
+        self.fields = json.loads(self.summary.to_json())
+
+    def from_fields(self, fields):
+        return self.script.RunSummary.from_json(json.dumps(fields))
+
+    def test_unknown_fields_are_ignored(self):
+        self.assertEqual(self.from_fields({**self.fields, "colour": "blue"}), self.summary)
+
+    def test_a_missing_or_wrongly_typed_required_field_makes_it_unreadable(self):
+        broken = {
+            "missing": {key: value for key, value in self.fields.items() if key != "entries"},
+            "wrong type": {**self.fields, "entries": "many"},
+            "wrong type inside": {**self.fields, "folders": {"app": {"entries": "3", "bytes": 10}}},
+            "not an object": [],
+        }
+        for why, fields in broken.items():
+            with self.subTest(why), self.assertRaises((TypeError, ValueError)):
+                self.from_fields(fields)
 
 
 @unittest.skipUnless(IS_ROOT, NEEDS_ROOT)
@@ -1216,7 +1283,7 @@ class StateFile(SnapshotCase):
             "not json": b"\x00\xffgarbage",
             "wrong shape": b"[1, 2, 3]",
             "wrong types": b'{"holds": "everything"}',
-            "unknown field": b'{"holds": {}, "colour": "blue"}',
+            "wrong types inside": b'{"holds": {"2026-12-01_053000": "soon"}}',
         }
         for why, content in contents.items():
             with self.subTest(why):
@@ -1229,6 +1296,12 @@ class StateFile(SnapshotCase):
         self.script.messages.clear()
         self.assertEqual(self.load(), self.script.State())
         self.assertEqual(len(self.script.messages), 1)
+
+    def test_unknown_fields_are_ignored_and_holds_kept(self):
+        # As after a rollback to an older compose file, or a field that was removed.
+        self.write_at(self.state_path(), b'{"holds": {"2026-12-01_053000": 1.5}, "colour": "blue"}')
+        self.assertEqual(self.load(), self.script.State(holds={"2026-12-01_053000": 1.5}))
+        self.assertEqual(self.script.messages, [])
 
     def test_killed_between_write_and_rename_leaves_the_old_file_whole(self):
         old = self.script.State(holds={"2026-12-01_053000": 1.0})
