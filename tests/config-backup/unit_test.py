@@ -658,7 +658,7 @@ class BuildSnapshot(SnapshotCase):
         self.write(b"app/zz-late.bin", b"late")
         self.build()
         self.keep("2026-12-01_053000")
-        previous_config = manifest(self.snapshot("2026-12-01_053000"))[b"app/config.xml"]
+        previous = self.tree_identity(self.snapshot("2026-12-01_053000"))
         # app/zz-late.bin is copied after app/config.xml has been linked. While
         # it is read, both change, the linked one in content and mode.
         self.write(b"app/zz-late.bin", b"late, edited")
@@ -675,7 +675,7 @@ class BuildSnapshot(SnapshotCase):
         self.hook(read=read)
         summary = self.build(previous="2026-12-01_053000")
         self.assertTrue(changes)
-        self.assertEqual(manifest(self.snapshot("2026-12-01_053000"))[b"app/config.xml"], previous_config)
+        self.assertEqual(self.tree_identity(self.snapshot("2026-12-01_053000")), previous)
         with open(self.partial(b"app/config.xml"), "rb") as config:
             self.assertEqual(config.read(), b"<config changed='yes'/>")
         self.assertEqual(stat.S_IMODE(os.lstat(self.partial(b"app/config.xml")).st_mode), 0o600)
@@ -1171,7 +1171,7 @@ class RunCase(SnapshotCase):
     def setUp(self):
         super().setUp()
         self.clock = Clock(local(self.START))
-        self.script.time = Patched(time, time=self.clock, sleep=self.sleeps.append)
+        self.script.time = Patched(time, time=self.clock, monotonic=self.clock, sleep=self.sleeps.append)
         self.script.HEALTH_FILE = os.path.join(self.temporary.name, "healthy-until")
 
     def deadline_value(self):
@@ -1180,6 +1180,14 @@ class RunCase(SnapshotCase):
 
     def lines(self, prefix):
         return [message for message in self.script.messages if message.startswith(prefix)]
+
+    def name(self, days=0):
+        """The name a run gets that many days after START."""
+        return self.script.snapshot_name(local(self.START) + days * 86400)
+
+    def summary_of(self, name):
+        with open(self.snapshot(name, b".config-backup.json")) as summary_file:
+            return self.script.RunSummary.from_json(summary_file.read())
 
 
 class RunOnce(RunCase):
@@ -1255,7 +1263,8 @@ class RunOnce(RunCase):
             self.clock.advance(86400)
         self.assertEqual(streaks, [{"app": 1}, {"app": 2}, {}])
 
-    def test_shrink_holds_the_previous_snapshot_until_the_hold_runs_out(self):
+    def shrinking_setup(self):
+        """One daily and one weekly kept, three-day holds, and a source where app/ is most of the tree."""
         self.settings = self.script.parse_settings(
             enabled_environment(
                 MIN_FREE_MB="1",
@@ -1270,11 +1279,21 @@ class RunOnce(RunCase):
             self.write(b"app/file-%d" % number)
         self.write(b"other/kept.txt")
         self.age()
-        first = "2026-12-03_053000"
-        self.run_once()
+
+    def shrink_source(self):
+        """Deletes 8 of app's 10 files: app/ and the whole tree both lose more than half."""
         for number in range(8):
             os.unlink(self.source_path(b"app/file-%d" % number))
+
+    def first_night_then_shrink(self):
+        self.shrinking_setup()
+        self.run_once()
+        self.shrink_source()
         self.clock.advance(86400)
+
+    def test_shrink_holds_the_previous_snapshot_until_the_hold_runs_out(self):
+        first = self.name()
+        self.first_night_then_shrink()
         self.run_once()
         self.assertIn(first, self.state.holds)
         self.assertEqual(self.state.last_full_snapshot, first)
@@ -1282,11 +1301,98 @@ class RunOnce(RunCase):
         self.clock.advance(86400)
         self.run_once()
         # 2026-12-04 went (only one daily and one weekly are kept); the held one stays.
-        self.assertEqual(self.snapshots(), [first, "2026-12-05_053000"])
+        self.assertEqual(self.snapshots(), [first, self.name(2)])
         self.clock.advance(3 * 86400)
         self.run_once()
-        self.assertEqual(self.snapshots(), ["2026-12-08_053000"])
+        self.assertEqual(self.snapshots(), [self.name(5)])
         self.assertEqual(self.state.holds, {})
+
+    def test_the_held_line_says_what_shrank_and_since_when(self):
+        self.first_night_then_shrink()
+        self.run_once()
+        held = self.lines("HELD")
+        self.assertEqual(len(held), 1)
+        self.assertTrue(held[0].endswith("lost more than 50% of its entries or bytes since it was taken"), held[0])
+
+    def test_the_new_snapshots_summary_names_what_shrank(self):
+        self.first_night_then_shrink()
+        self.run_once()
+        summary = self.summary_of(self.name(1))
+        self.assertEqual(summary.shrunk_folders, ["app"])
+        self.assertTrue(summary.whole_tree_shrunk)
+        self.assertEqual(self.summary_of(self.name()).shrunk_folders, [])
+
+    def test_an_unreadable_previous_summary_holds_the_previous_snapshot(self):
+        self.rich_tree()
+        self.run_once()
+        self.write_at(self.snapshot(self.name(), b".config-backup.json"), b"not json")
+        self.clock.advance(86400)
+        self.run_once()
+        self.assertIn(self.name(), self.state.holds)
+        self.assertIn("unreadable", self.lines("HELD")[0])
+        # A missing comparison is no evidence of a shrink, so no alarm.
+        self.assertEqual(self.state.whole_tree_shrink_until, 0)
+
+    def test_the_hold_is_saved_before_the_rename_so_a_kill_there_loses_nothing(self):
+        self.first_night_then_shrink()
+        second = self.name(1).encode()
+
+        def rename(source, target, **kwargs):
+            if target == second:
+                raise Killed
+            return os.rename(source, target, **kwargs)
+
+        self.hook(rename=rename)
+        with self.assertRaises(Killed):
+            self.run_once()
+        saved = self.at_backup(self.script.load_state)
+        self.assertEqual(self.snapshots(), [self.name()])
+        self.assertIn(self.name(), saved.holds)
+        self.assertEqual(saved.last_full_snapshot, self.name())
+        self.assertGreater(saved.whole_tree_shrink_until, self.clock())
+        # Nothing has to be undone: with the source refilled, the hold runs out
+        # by itself and the held snapshot is pruned like any other.
+        self.script.os = os
+        for number in range(8):
+            self.write(b"app/file-%d" % number)
+        self.state = saved
+        self.clock.advance(4 * 86400)
+        self.run_once()
+        self.assertEqual(self.snapshots(), [self.name(5)])
+        self.assertEqual(self.state.holds, {})
+
+    def test_a_failed_save_after_publishing_keeps_the_hold(self):
+        self.first_night_then_shrink()
+        save = self.script.save_state
+
+        def save_failing_after_publish(backup_fd, state):
+            # The save after the rename is the only one with no run marker and no failure.
+            if not state.run_started and not state.last_failure:
+                raise OSError(errno.EIO, "Input/output error")
+            save(backup_fd, state)
+
+        self.script.save_state = save_failing_after_publish
+        self.run_once()
+        self.assertEqual(self.snapshots(), [self.name(), self.name(1)])
+        saved = self.at_backup(self.script.load_state)
+        self.assertIn(self.name(), saved.holds)
+        self.assertGreater(saved.whole_tree_shrink_until, self.clock())
+        self.assertIn("after publishing", saved.last_failure)
+        self.assertEqual(saved.run_started, 0)
+
+    def test_the_run_is_marked_as_started_in_state_json_before_the_copy(self):
+        self.rich_tree()
+        marks = []
+        build = self.script.build_snapshot
+
+        def build_after_looking(*args):
+            marks.append(self.at_backup(self.script.load_state).run_started)
+            return build(*args)
+
+        self.script.build_snapshot = build_after_looking
+        self.run_once()
+        self.assertEqual(marks, [self.clock()])
+        self.assertEqual(self.at_backup(self.script.load_state).run_started, 0)
 
     def test_a_hung_copy_lets_the_deadline_lapse(self):
         self.rich_tree()
@@ -1318,6 +1424,21 @@ class RunOnce(RunCase):
         self.assertEqual(seen, [5400 + 180, 10800 + 180, 21600])
         self.assertIn("MAX_RUN_SECONDS", self.state.last_failure)
 
+    def test_the_run_limit_ignores_the_wall_clock_jumping(self):
+        self.rich_tree()
+        wall = Clock(self.clock())
+        self.script.time = Patched(time, time=wall, monotonic=self.clock, sleep=self.sleeps.append)
+        build = self.script.build_snapshot
+
+        def build_while_time_sync_jumps(settings, source_fd, backup_fd, previous, progress, now):
+            wall.advance(2 * 86400)
+            progress()
+            return build(settings, source_fd, backup_fd, previous, progress, now)
+
+        self.script.build_snapshot = build_while_time_sync_jumps
+        self.run_once()
+        self.assertEqual(self.state.last_failure, "")
+
     def test_progress_does_not_report_healthy_when_a_problem_was_present(self):
         self.rich_tree()
         self.run_once(healthy=False)
@@ -1345,6 +1466,67 @@ class Loop(RunCase):
         for _ in range(times):
             self.clock.advance(after)
             self.service.poll()
+
+    def restart(self):
+        """A new Service on the same folders, as after the container restarted."""
+        self.service = self.script.Service(self.settings, self.clock(), self.source_fd, self.backup_fd)
+
+    def cut_short_then_restart(self, interruption):
+        finish = self.script.finish_folders
+
+        def cut_short(*args):
+            raise interruption("cut short")
+
+        self.script.finish_folders = cut_short
+        with self.assertRaises(interruption):
+            self.poll(after=900)
+        self.assertTrue(os.path.exists(self.partial()))
+        self.script.finish_folders = finish
+        self.restart()
+
+    def assert_counted_as_failed_then_retried(self):
+        interrupted = self.lines("INTERRUPTED")
+        self.assertEqual(len(interrupted), 1)
+        self.assertIn("mem_limit", interrupted[0])
+        # A run outcome is a FAILED or PUBLISHED line; this is neither.
+        self.assertEqual(self.lines("FAILED"), [])
+        self.assertIn("never finished", self.service.state.last_failure)
+        self.assertEqual(self.at_backup(self.script.load_state).run_started, 0)
+        self.poll(after=900)
+        self.assertEqual(self.snapshots(), [], "the retry waits RETRY_SECONDS, not the startup delay")
+        self.assertLess(self.deadline_value(), self.clock(), "unhealthy meanwhile")
+        self.poll(after=2700)
+        self.assertEqual(len(self.snapshots()), 1)
+        self.assertFalse(os.path.lexists(self.partial()))
+        self.assertEqual(self.service.state.last_failure, "")
+
+    def test_a_run_killed_part_way_counts_as_failed_and_the_retry_cleans_up(self):
+        self.cut_short_then_restart(Killed)
+        self.assert_counted_as_failed_then_retried()
+
+    def test_a_run_stopped_part_way_counts_as_failed_and_the_retry_cleans_up(self):
+        self.cut_short_then_restart(self.script.Stopped)
+        self.assert_counted_as_failed_then_retried()
+
+    def test_a_kill_while_pruning_is_not_a_failed_run(self):
+        self.settings = self.script.parse_settings(
+            enabled_environment(MIN_FREE_MB="1", KEEP_DAILY="1", KEEP_WEEKLY="1")
+        )
+        self.restart()
+        self.poll(after=900)
+        remove_tree = self.script.remove_tree
+
+        def killed(*args):
+            raise Killed
+
+        self.script.remove_tree = killed
+        self.clock.advance(86400)
+        with self.assertRaises(Killed):
+            self.service.poll()
+        self.script.remove_tree = remove_tree
+        self.restart()
+        self.assertEqual(self.lines("INTERRUPTED"), [])
+        self.assertEqual(self.service.state.last_failure, "")
 
     def test_the_first_run_waits_for_the_startup_delay(self):
         self.poll(after=0)

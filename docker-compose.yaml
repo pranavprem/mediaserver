@@ -806,6 +806,10 @@ services:
             unsettled: list[str]
             started: float
             seconds: float
+            # Compared with the previous snapshot: top-level folders, and whether the
+            # whole tree, that lost more than SHRINK_PERCENT of their entries or bytes.
+            shrunk_folders: list[str] = dataclasses.field(default_factory=list)
+            whole_tree_shrunk: bool = False
 
             def to_json(self) -> str:
                 return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
@@ -840,6 +844,10 @@ services:
             # Why the last run failed; cleared by the next run that succeeds.
             last_failure: str = ""
             last_failure_at: float = 0.0
+            # When the run in progress started; 0 when none is. Still set at a start
+            # means the previous run was killed (an out-of-memory kill leaves no
+            # other trace).
+            run_started: float = 0.0
 
             def to_json(self) -> str:
                 return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
@@ -860,6 +868,7 @@ services:
                     and isinstance(self.last_full_snapshot, str)
                     and isinstance(self.last_failure, str)
                     and isinstance(self.last_failure_at, numbers)
+                    and isinstance(self.run_started, numbers)
                 )
 
 
@@ -1891,25 +1900,27 @@ services:
                         self.logged_at[problem] = now
 
 
-        def run_progress(settings: Settings, deadline: Deadline, started: float, healthy: bool) -> Callable[[], None]:
+        def run_progress(settings: Settings, deadline: Deadline, healthy: bool) -> Callable[[], None]:
             """The progress callback for one run: enforces MAX_RUN_SECONDS and keeps the deadline moving.
 
-            The deadline moves only while the copy makes progress, so a stalled run turns
+            The deadline moves only while the run makes progress, so a stalled run turns
             the container unhealthy, and never past the run's time limit. It does not
-            move at all if something was already wrong when the run began.
+            move at all if something was already wrong when the run began. The limit
+            uses the monotonic clock, so a time sync that steps the wall clock neither
+            stops a run early nor lets one run on.
             """
-            limit = started + settings.max_run_seconds
+            limit = time.monotonic() + settings.max_run_seconds
 
             def progress() -> None:
-                now = time.time()
-                if now > limit:
+                left = limit - time.monotonic()
+                if left < 0:
                     raise RunFailed(
                         f"the run took longer than MAX_RUN_SECONDS ({duration(settings.max_run_seconds)}) and was "
                         "stopped. A disk may be failing or very slow; check both. Raise MAX_RUN_SECONDS only if the "
                         "config folder really needs that long"
                     )
                 if healthy:
-                    deadline.push(min(now + 3 * settings.poll_seconds, limit))
+                    deadline.push(time.time() + min(3 * settings.poll_seconds, left))
 
             return progress
 
@@ -1953,41 +1964,73 @@ services:
                 return None
 
 
+        class StateKeeper:
+            """The state as last saved to state.json.
+
+            A run saves through it at each step, so a failure is recorded on top of what
+            was actually saved (a hold placed before publishing included), never on top
+            of an older copy that would overwrite it.
+            """
+
+            def __init__(self, backup_fd: int, state: State) -> None:
+                self.backup_fd = backup_fd
+                self.current = state
+
+            def save(self, state: State, when: str) -> None:
+                try:
+                    save_state(self.backup_fd, state)
+                except OSError as error:
+                    raise failure(f"saving state.json {when}", error) from error
+                self.current = state
+
+
         def hold(state: State, name: str, until: float, reason: str) -> State:
             log(f"HELD: snapshot {name} is kept until {local_clock(until)} because {reason}")
             return dataclasses.replace(state, holds={**state.holds, name: max(until, state.holds.get(name, 0.0))})
 
 
-        def held_on_shrink(
+        def judge_shrink(
             settings: Settings, state: State, previous: str, before: RunSummary | None, new: RunSummary, now: float
-        ) -> State:
-            """Holds the previous snapshot when the new one shows the config folder shrank."""
+        ) -> tuple[State, RunSummary]:
+            """Holds the previous snapshot when the new copy shows the config folder shrank.
+
+            The findings also go into the new snapshot's summary.
+            """
             until = now + settings.hold_seconds
             if before is None:
                 # Without the previous summary a shrink cannot be ruled out; keeping
                 # one extra snapshot for a while is the safe side.
-                return hold(state, previous, until, "its summary is unreadable, so a shrink cannot be ruled out")
+                reason = "its summary is unreadable, so a shrink since it was taken cannot be ruled out"
+                return hold(state, previous, until, reason), new
             findings = shrink_findings(before, new, settings)
+            new = dataclasses.replace(new, shrunk_folders=findings.folders, whole_tree_shrunk=findings.whole_tree)
             share = f"more than {settings.shrink_percent}% of its entries or bytes"
             if findings.whole_tree:
                 state = dataclasses.replace(
                     state, whole_tree_shrink_until=now + settings.shrink_alert_seconds, last_full_snapshot=previous
                 )
-                return hold(state, previous, until, f"the whole config folder lost {share} since")
+                return hold(state, previous, until, f"the whole config folder lost {share} since it was taken"), new
             if findings.folders:
                 folders = ", ".join(shown((os.fsencode(folder),)) for folder in findings.folders)
-                return hold(state, previous, until, f"each of these folders lost {share} since: {folders}")
-            return state
+                return hold(state, previous, until, f"each of these folders lost {share} since: {folders}"), new
+            return state, new
 
 
-        def updated_state(settings: Settings, state: State, backup_fd: int, previous: str | None, new: RunSummary) -> State:
-            """The state after a published run: streaks, holds, and no failure."""
+        def state_before_publish(
+            settings: Settings, state: State, backup_fd: int, previous: str | None, new: RunSummary
+        ) -> tuple[State, RunSummary]:
+            """This run's holds and shrink alert, worked out before publishing so they can be saved first."""
             now = time.time()
+            state = dataclasses.replace(state, holds={name: until for name, until in state.holds.items() if until > now})
+            if previous is None:
+                return state, new
+            return judge_shrink(settings, state, previous, read_summary(backup_fd, previous), new, now)
+
+
+        def state_after_publish(state: State, new: RunSummary) -> State:
+            """A published run clears the failure and the run marker, and updates the unsettled streaks."""
             streaks = {folder: state.unsettled_streaks.get(folder, 0) + 1 for folder in new.unsettled}
-            state = dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0)
-            if previous is not None:
-                state = held_on_shrink(settings, state, previous, read_summary(backup_fd, previous), new, now)
-            return dataclasses.replace(state, holds={name: until for name, until in state.holds.items() if until > now})
+            return dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0, run_started=0.0)
 
 
         def prune(backup_fd: int, state: State, settings: Settings) -> None:
@@ -2006,41 +2049,55 @@ services:
 
 
         def take_snapshot(
-            settings: Settings, state: State, source_fd: int, backup_fd: int, progress: Callable[[], None]
-        ) -> State:
+            settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
+        ) -> None:
             check_source(source_fd)
             names = prepare_backup(backup_fd)
+            # Left behind if this process dies mid-run, so the next start can count
+            # the run as failed instead of copying, dying and retrying for ever.
+            keeper.save(dataclasses.replace(keeper.current, run_started=time.time()), "before the run")
             name = next_name(time.time(), names)
             previous = names[-1] if names else None
             log(f"STARTED: snapshot {name}" + (f", linking unchanged files to {previous}" if previous else ""))
             summary = build_snapshot(settings, source_fd, backup_fd, previous, progress, time.time)
+            state, summary = state_before_publish(settings, keeper.current, backup_fd, previous, summary)
+            # Saved before the rename, so a kill just after it cannot lose a hold on the
+            # last full copy. Should the new snapshot never appear, the hold only keeps
+            # an existing snapshot a while longer and runs out by itself.
+            keeper.save(state, f"before publishing {name}")
             publish(backup_fd, name, summary)
             log(describe(name, summary))
             if summary.unsettled:
                 folders = ", ".join(shown((os.fsencode(folder),)) for folder in summary.unsettled)
                 log(f"UNSETTLED: these kept changing throughout the copy and may not be consistent: {folders}")
+            # Saved before pruning: from here on, a kill is not a failed run.
+            keeper.save(state_after_publish(keeper.current, summary), f"after publishing {name}")
             try:
-                state = updated_state(settings, state, backup_fd, previous, summary)
-                # Saved before pruning, so a hold placed by this run survives a kill.
-                save_state(backup_fd, state)
-                prune(backup_fd, state, settings)
+                prune(backup_fd, keeper.current, settings)
             except OSError as error:
-                raise failure(f"after publishing {name}, saving state.json or pruning", error) from error
-            return state
+                raise failure(f"after publishing {name}, pruning old snapshots", error) from error
 
 
-        def record_failure(settings: Settings, state: State, backup_fd: int, reason: str) -> State:
+        def record_failure(settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED") -> State:
             failed_at = time.time()
-            log(f"FAILED: {reason}. Next attempt at {local_clock(failed_at + settings.retry_seconds)}")
-            state = dataclasses.replace(state, last_failure=reason, last_failure_at=failed_at)
+            log(f"{label}: {reason}. Next attempt at {local_clock(failed_at + settings.retry_seconds)}")
+            state = dataclasses.replace(keeper.current, last_failure=reason, last_failure_at=failed_at, run_started=0.0)
             try:
-                save_state(backup_fd, state)
-            except OSError as error:
-                log(
-                    f"STATE: state.json could not be saved either ({error.strerror}); the failure is remembered "
-                    "only until this container restarts"
-                )
+                keeper.save(state, "to record the failure")
+            except RunFailed as error:
+                log(f"STATE: {error}. The failure is remembered only until this container restarts")
             return state
+
+
+        def record_interrupted_run(settings: Settings, state: State, backup_fd: int) -> State:
+            """Counts a run that state.json says started but never finished as a failed run."""
+            reason = (
+                f"the run that started at {local_clock(state.run_started)} never finished: the container was "
+                "stopped or killed during it, or ran out of memory. If this repeats, raise mem_limit for "
+                "config-backup in docker-compose.yaml"
+            )
+            # Not a FAILED line: that word reports how a run ended, and none ran here.
+            return record_failure(settings, StateKeeper(backup_fd, state), reason, "INTERRUPTED")
 
 
         def run_once(
@@ -2051,9 +2108,10 @@ services:
             Returns the new state. A failure is logged and recorded in it, never raised:
             the loop then retries after RETRY_SECONDS and reports unhealthy meanwhile.
             """
-            progress = run_progress(settings, deadline, time.time(), healthy)
+            keeper = StateKeeper(backup_fd, state)
+            progress = run_progress(settings, deadline, healthy)
             try:
-                return take_snapshot(settings, state, source_fd, backup_fd, progress)
+                take_snapshot(settings, keeper, source_fd, backup_fd, progress)
             except RunFailed as failed:
                 reason = str(failed)
             except Exception as error:  # noqa: BLE001 - a bug, see below
@@ -2061,7 +2119,9 @@ services:
                 # the container unhealthy, instead of a restart loop that copies the
                 # whole folder again every minute.
                 reason = f"unexpected error {error!r}; this is a bug in the config-backup script"
-            return record_failure(settings, state, backup_fd, reason)
+            else:
+                return keeper.current
+            return record_failure(settings, keeper, reason)
 
 
         def same_filesystem(source_fd: int, backup_fd: int) -> bool:
@@ -2081,7 +2141,11 @@ services:
                 self.deadline = Deadline()
                 self.announcer = Announcer()
                 # A redeploy restarts every app at once; let them settle before copying.
-                self.next_attempt = started + settings.startup_delay_seconds
+                # Waits use the monotonic clock, so a time sync cannot skip or stretch them.
+                self.next_attempt = time.monotonic() + settings.startup_delay_seconds
+                if self.state.run_started:
+                    self.state = record_interrupted_run(settings, self.state, backup_fd)
+                    self.next_attempt = time.monotonic() + settings.retry_seconds
 
             def poll(self) -> None:
                 now = time.time()
@@ -2095,13 +2159,13 @@ services:
                 self.announcer.report(problems, now)
                 if not problems:
                     self.deadline.push(now + 3 * self.settings.poll_seconds)
-                if now >= self.next_attempt and is_due(now, names, self.settings):
+                if time.monotonic() >= self.next_attempt and is_due(now, names, self.settings):
                     self.run(healthy=not problems)
 
             def run(self, healthy: bool) -> None:
                 self.state = run_once(self.settings, self.state, self.source_fd, self.backup_fd, self.deadline, healthy)
                 if self.state.last_failure:
-                    self.next_attempt = time.time() + self.settings.retry_seconds
+                    self.next_attempt = time.monotonic() + self.settings.retry_seconds
 
 
         def serve(settings: Settings, started: float) -> None:
