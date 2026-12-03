@@ -669,8 +669,10 @@ services:
         import json
         import os
         import re
+        import resource
         import signal
         import stat
+        import sys
         import time
         from collections.abc import Callable, Mapping
 
@@ -693,6 +695,13 @@ services:
         PROGRESS_BYTES = 64 * MEGABYTE
         # Seconds before each settle walk; the last one repeats.
         SETTLE_WAITS = (1, 2, 4, 8)
+        # Deepest folder level the walk follows. Each level takes three Python frames
+        # and three open handles while the walk is below it.
+        MAX_FOLDER_DEPTH = 1000
+        RECURSION_LIMIT = 4 * MAX_FOLDER_DEPTH
+        OPEN_FILES_NEEDED = 3 * MAX_FOLDER_DEPTH + 256
+        # Paths with more levels are shortened in log lines.
+        SHOWN_LEVELS = 8
         FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         # O_NONBLOCK: an entry swapped for a fifo after it was listed would
         # otherwise block the open until something writes to the fifo.
@@ -703,6 +712,10 @@ services:
         STATE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns")
         DISK_FULL = "The disk is full. Free up space on the backup disk or point CONFIG_BACKUP_ROOT at a bigger one"
         REFUSED = "Even root was refused. Check that the service still has its four capabilities (cap_add)"
+        TOO_MANY_OPEN = (
+            "Too many files are open at once, which happens with folders nested very deep. Remove that chain of "
+            "folders, or raise the container's open-file limit (ulimits nofile)"
+        )
         ERROR_ADVICE = {
             errno.ENOSPC: DISK_FULL,
             errno.EDQUOT: DISK_FULL,
@@ -710,6 +723,8 @@ services:
             errno.EIO: "The disk reported a read or write error. Check the health of both disks",
             errno.EACCES: REFUSED,
             errno.EPERM: REFUSED,
+            errno.EMFILE: TOO_MANY_OPEN,
+            errno.ENFILE: TOO_MANY_OPEN,
         }
         DEFAULT_ADVICE = "Check the disks and the messages above; the run is retried automatically"
         TIME_OF_DAY = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
@@ -806,6 +821,8 @@ services:
             unsettled: list[str]
             started: float
             seconds: float
+            # Source paths that were deliberately not copied; the log says why.
+            left_out: list[str] = dataclasses.field(default_factory=list)
             # Compared with the previous snapshot: top-level folders, and whether the
             # whole tree, that lost more than SHRINK_PERCENT of their entries or bytes.
             shrunk_folders: list[str] = dataclasses.field(default_factory=list)
@@ -1026,7 +1043,10 @@ services:
 
         def shown(path: tuple[bytes, ...]) -> str:
             """A path for a log line. Bytes that are not UTF-8 and control characters are
-            escaped, so a file name cannot forge or split a line."""
+            escaped, so a file name cannot forge or split a line; a very deep path keeps
+            its top-level folder and its last levels."""
+            if len(path) > SHOWN_LEVELS:
+                return f"{shown(path[:2])}/.../{shown(path[-2:])} ({len(path)} levels deep)"
             text = b"/".join(path).decode("utf-8", "backslashreplace") or "."
             return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
 
@@ -1159,6 +1179,7 @@ services:
                 source_fd: int,
                 partial_fd: int,
                 previous_fd: int | None,
+                backup: os.stat_result,
                 progress: Callable[[], None],
                 now: Callable[[], float],
             ) -> None:
@@ -1166,6 +1187,8 @@ services:
                 self.source_fd = source_fd
                 self.partial_fd = partial_fd
                 self.previous_fd = previous_fd
+                # The backup folder itself, should it lie inside the source.
+                self.backup = backup
                 self.progress = progress
                 self.now = now
                 self.root = Entry(os.fstat(source_fd), children={})
@@ -1173,10 +1196,19 @@ services:
                 # entry of this tree's copy, so the other names link to it.
                 self.copies: dict[tuple[int, int], tuple[tuple[bytes, ...], Entry]] = {}
                 self.unsettled: list[str] = []
+                self.left_out: list[str] = []
 
             def copy_all(self) -> Entry:
                 for name in listing(self.source_fd):
-                    if not self.settle(name):
+                    if name == SUMMARY_FILE:
+                        # A whole-folder restore that kept a snapshot's summary. Copied,
+                        # it would collide with this run's own summary.
+                        self.leave_out(
+                            (name,),
+                            "at the top of the config folder is a leftover from restoring a whole snapshot; it is "
+                            "not copied and can be deleted",
+                        )
+                    elif not self.settle(name):
                         self.unsettled.append(os.fsdecode(name))
                 # The root's own times change as top-level entries come and go.
                 self.root = dataclasses.replace(self.root, source=os.fstat(self.source_fd))
@@ -1191,6 +1223,13 @@ services:
                     if self.reconcile(self.root, name, *fds, (name,)) == 0:
                         return True
                 return False
+
+            def leave_out(self, path: tuple[bytes, ...], why: str) -> None:
+                """Records a source path that is deliberately not copied, logging it once per run."""
+                shown_path = os.fsdecode(b"/".join(path))
+                if shown_path not in self.left_out:
+                    self.left_out.append(shown_path)
+                    log(f"LEFT OUT: {shown(path)} {why}")
 
             def reconcile(
                 self,
@@ -1218,6 +1257,13 @@ services:
                 path: tuple[bytes, ...],
             ) -> int:
                 current = lstat_at(name, source_fd)
+                if current is not None and is_folder(current) and same_inode(current, self.backup):
+                    self.leave_out(
+                        path,
+                        "is this service's own backup folder (CONFIG_BACKUP_ROOT is inside the config folder), so it "
+                        "is not copied. Point CONFIG_BACKUP_ROOT at a folder on another disk",
+                    )
+                    return 0
                 recorded = folder.children.get(name)
                 redone = 0
                 if recorded is not None and (current is None or not same_kind(recorded.source, current)):
@@ -1254,6 +1300,12 @@ services:
                 previous_fd: int | None,
                 path: tuple[bytes, ...],
             ) -> int:
+                if len(path) > MAX_FOLDER_DEPTH:
+                    raise RunFailed(
+                        f"{shown(path[:1])} has folders nested more than {MAX_FOLDER_DEPTH} levels deep, deeper than "
+                        "this service follows, so no snapshot was taken. Find that chain (find the folder with "
+                        f"-mindepth {MAX_FOLDER_DEPTH} -type d) and remove it or move it out of the config folder"
+                    )
                 source_child = open_folder(name, source_fd, current)
                 if source_child is None:
                     # Gone or replaced since it was listed; the next walk sees what it is now.
@@ -1529,7 +1581,7 @@ services:
                 tally(child, counts)
 
 
-        def summarize(root: Entry, unsettled: list[str], started: float, seconds: float) -> RunSummary:
+        def summarize(root: Entry, builder: "Builder", started: float, seconds: float) -> RunSummary:
             totals = dict.fromkeys(("entries", "bytes", "copied_files", "linked_files", "skipped_special"), 0)
             folders = {}
             for name, entry in root.children.items():
@@ -1539,7 +1591,14 @@ services:
                     folders[os.fsdecode(name)] = {"entries": counts["entries"], "bytes": counts["bytes"]}
                 for key, count in counts.items():
                     totals[key] += count
-            return RunSummary(**totals, folders=folders, unsettled=unsettled, started=started, seconds=seconds)
+            return RunSummary(
+                **totals,
+                folders=folders,
+                unsettled=builder.unsettled,
+                left_out=builder.left_out,
+                started=started,
+                seconds=seconds,
+            )
 
 
         def open_previous(backup_fd: int, previous: str | None) -> int | None:
@@ -1563,7 +1622,7 @@ services:
             previous: str | None,
             progress: Callable[[], None],
             now: Callable[[], float],
-        ) -> tuple[Entry, list[str]]:
+        ) -> tuple[Entry, "Builder"]:
             # The steps below wrap errors with the path they concern; this catches the
             # rest, so a failure always arrives as RunFailed.
             try:
@@ -1572,7 +1631,7 @@ services:
                 try:
                     previous_fd = open_previous(backup_fd, previous)
                     try:
-                        builder = Builder(settings, source_fd, partial_fd, previous_fd, progress, now)
+                        builder = Builder(settings, source_fd, partial_fd, previous_fd, os.fstat(backup_fd), progress, now)
                         root = builder.copy_all()
                         finish_folders(root, partial_fd, ())
                         verify_snapshot(root, partial_fd)
@@ -1583,7 +1642,7 @@ services:
                     os.close(partial_fd)
             except OSError as error:
                 raise failure("building .partial", error) from error
-            return root, builder.unsettled
+            return root, builder
 
 
         def discard_partial(backup_fd: int, failed: RunFailed) -> None:
@@ -1613,11 +1672,11 @@ services:
             """
             started = now()
             try:
-                root, unsettled = copy_into_partial(settings, source_fd, backup_fd, previous, progress, now)
+                root, builder = copy_into_partial(settings, source_fd, backup_fd, previous, progress, now)
             except RunFailed as failed:
                 discard_partial(backup_fd, failed)
                 raise
-            return summarize(root, unsettled, started, now() - started)
+            return summarize(root, builder, started, now() - started)
 
 
         def list_snapshots(backup_fd: int) -> list[str]:
@@ -1925,11 +1984,17 @@ services:
             return progress
 
 
-        def check_source(source_fd: int) -> None:
+        def check_source(source_fd: int, backup_fd: int) -> None:
             try:
                 empty = not os.listdir(source_fd)
+                itself = same_inode(os.fstat(source_fd), os.fstat(backup_fd))
             except OSError as error:
                 raise failure("reading the config folder", error) from error
+            if itself:
+                raise RunFailed(
+                    "CONFIG_BACKUP_ROOT is the config folder itself, so each snapshot would be copied into the next "
+                    "and nothing was copied. Point CONFIG_BACKUP_ROOT at a folder on another disk and redeploy"
+                )
             if empty:
                 # A missing disk or a wiped folder must not produce an empty snapshot
                 # that then rotates the good ones away.
@@ -2051,7 +2116,7 @@ services:
         def take_snapshot(
             settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
         ) -> None:
-            check_source(source_fd)
+            check_source(source_fd, backup_fd)
             names = prepare_backup(backup_fd)
             # Left behind if this process dies mid-run, so the next start can count
             # the run as failed instead of copying, dying and retrying for ever.
@@ -2124,6 +2189,21 @@ services:
             return record_failure(settings, keeper, reason)
 
 
+        def allow_deep_folders() -> None:
+            """Lets the walk follow folders down to MAX_FOLDER_DEPTH levels.
+
+            Python 3.12 and later keep Python frames off the C stack, so a high
+            recursion limit is safe: on python:3.13-alpine a recursion shaped like the
+            walk, 30,000 levels deep (90,000 frames, a handle held per level), ran fine
+            within this service's memory and pids limits. The open-file soft limit is
+            raised as far as the hard limit allows.
+            """
+            sys.setrecursionlimit(max(sys.getrecursionlimit(), RECURSION_LIMIT))
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft < OPEN_FILES_NEEDED:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(OPEN_FILES_NEEDED, hard), hard))
+
+
         def same_filesystem(source_fd: int, backup_fd: int) -> bool:
             # Proves a different filesystem, not a different physical disk.
             return os.fstat(source_fd).st_dev == os.fstat(backup_fd).st_dev
@@ -2169,6 +2249,7 @@ services:
 
 
         def serve(settings: Settings, started: float) -> None:
+            allow_deep_folders()
             source_fd = os.open(SOURCE, FOLDER_FLAGS)
             backup_fd = os.open(BACKUP, FOLDER_FLAGS)
             log(

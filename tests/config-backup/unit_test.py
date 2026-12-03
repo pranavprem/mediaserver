@@ -26,6 +26,7 @@ import errno
 import os
 import pathlib
 import re
+import resource
 import signal
 import stat
 import tempfile
@@ -775,6 +776,84 @@ class BuildSnapshot(SnapshotCase):
         self.hook(fstatvfs=lambda fd: types.SimpleNamespace(f_bavail=10, f_frsize=4096))
         self.assert_failed("MIN_FREE_MB")
 
+    def deep_chain(self, levels):
+        """A folder "deep" with a chain of that many folders named "d" below it."""
+        bottom = self.write(b"deep/" + b"d/" * levels + b"bottom.txt", b"bottom")
+        self.age()
+        return bottom
+
+    def test_a_folder_nested_400_levels_deep_is_copied(self):
+        # Any app can make such a chain; it must not stop every other app's backup.
+        self.script.allow_deep_folders()
+        self.rich_tree()
+        self.deep_chain(400)
+        self.build()
+        self.assert_matches_source(self.partial())
+
+    def test_a_folder_nested_deeper_than_the_limit_fails_the_run_and_names_its_top_folder(self):
+        self.script.MAX_FOLDER_DEPTH = 30
+        self.rich_tree()
+        self.deep_chain(40)
+        message = self.assert_failed("deep", "30 levels", "remove")
+        self.assertLess(len(message), 600)
+
+    def test_running_out_of_file_handles_fails_the_run_and_names_the_top_folder(self):
+        self.rich_tree()
+        self.deep_chain(40)
+        opened = []
+
+        def open_hook(path, flags, mode=0o777, *, dir_fd=None):
+            if path == b"d" and flags & os.O_DIRECTORY:
+                opened.append(path)
+                # Once: after the walk unwinds its handles are closed again.
+                if len(opened) == 21:
+                    raise OSError(errno.EMFILE, "Too many open files")
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+
+        self.hook(open=open_hook)
+        message = self.assert_failed("deep/d/", "EMFILE", "open-file limit")
+        self.assertLess(len(message), 600)
+
+    def test_the_open_file_limit_is_raised_for_deep_folders(self):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+            self.script.allow_deep_folders()
+            raised, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            self.assertEqual(raised, min(self.script.OPEN_FILES_NEEDED, hard))
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_a_top_level_summary_file_in_the_source_is_left_out(self):
+        # What a whole-folder restore leaves behind if it keeps the snapshot's summary.
+        self.rich_tree()
+        self.write(b".config-backup.json", b"{}")
+        summary = self.build()
+        self.assertFalse(os.path.lexists(self.partial(b".config-backup.json")))
+        self.assertEqual(summary.left_out, [".config-backup.json"])
+        left_out = [message for message in self.script.messages if message.startswith("LEFT OUT")]
+        self.assertEqual(len(left_out), 1)
+        self.assertIn("can be deleted", left_out[0])
+        # Deeper down, the same name is an ordinary file.
+        self.write(b"app/.config-backup.json", b"{}")
+        self.script.messages.clear()
+        os.rename(self.partial(), os.path.join(self.backup, b"first"))
+        self.build()
+        self.assertTrue(os.path.exists(self.partial(b"app/.config-backup.json")))
+
+    def test_a_file_hardlinked_between_two_top_level_folders_stays_one_inode(self):
+        self.rich_tree()
+        os.link(self.source_path(b"app/config.xml"), self.source_path(b"media/config-link.xml"))
+        self.age()
+        for night, previous in enumerate((None, "2026-12-01_053000")):
+            with self.subTest(night=night):
+                summary = self.build(previous)
+                first = self.inode(self.partial(b"app/config.xml"))
+                self.assertEqual(self.inode(self.partial(b"media/config-link.xml")), first)
+                self.assertEqual(summary.unsettled, [])
+                if previous is None:
+                    self.keep("2026-12-01_053000")
+
     def test_summary_survives_json_with_names_that_are_not_utf8(self):
         summary = self.script.RunSummary(
             entries=3,
@@ -788,6 +867,34 @@ class BuildSnapshot(SnapshotCase):
             seconds=2.5,
         )
         self.assertEqual(self.script.RunSummary.from_json(summary.to_json()), summary)
+
+
+class BackupInsideSource(SnapshotCase):
+    """CONFIG_BACKUP_ROOT set to a folder inside the config folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.rich_tree()
+        self.backup = self.source_path(b"app/backups")
+        os.mkdir(self.backup)
+
+    def test_the_backup_folder_is_left_out_and_never_walked(self):
+        summary = self.build()
+        self.assertFalse(os.path.lexists(self.partial(b"app/backups")))
+        self.assertEqual(summary.left_out, ["app/backups"])
+        left_out = [message for message in self.script.messages if message.startswith("LEFT OUT")]
+        self.assertEqual(len(left_out), 1)
+        self.assertIn("CONFIG_BACKUP_ROOT", left_out[0])
+        self.assertEqual(summary.unsettled, [])
+
+    def test_the_backup_folder_being_the_config_folder_itself_fails_the_run(self):
+        source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(self.script.RunFailed) as raised:
+                self.script.check_source(source_fd, source_fd)
+        finally:
+            os.close(source_fd)
+        self.assertIn("CONFIG_BACKUP_ROOT is the config folder itself", str(raised.exception))
 
 
 @unittest.skipUnless(IS_ROOT, NEEDS_ROOT)
