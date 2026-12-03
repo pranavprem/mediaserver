@@ -632,8 +632,10 @@ services:
       # snapshot holds that snapshot for HOLD_SECONDS (30 days). For the whole
       # tree, the container also reports unhealthy for SHRINK_ALERT_SECONDS.
       - SHRINK_PERCENT=50
-      # Top-level folders with fewer entries than this are not shrink-checked.
+      # A top-level folder's entry count is shrink-checked only from this many
+      # entries, and its size only from this many bytes (10 MiB).
       - SHRINK_MIN_ENTRIES=50
+      - SHRINK_MIN_BYTES=10485760
       - HOLD_SECONDS=2592000
       - SHRINK_ALERT_SECONDS=604800
       # Unhealthy once the same folder changed throughout this many runs in a row.
@@ -741,6 +743,7 @@ services:
             "POLL_SECONDS",
             "SHRINK_PERCENT",
             "SHRINK_MIN_ENTRIES",
+            "SHRINK_MIN_BYTES",
             "HOLD_SECONDS",
             "SHRINK_ALERT_SECONDS",
             "UNSETTLED_ALERT_RUNS",
@@ -781,6 +784,7 @@ services:
             poll_seconds: int
             shrink_percent: int
             shrink_min_entries: int
+            shrink_min_bytes: int
             hold_seconds: int
             shrink_alert_seconds: int
             unsettled_alert_runs: int
@@ -1031,13 +1035,16 @@ services:
         def is_clean(before: os.stat_result, after: os.stat_result, read_started: float, racy_seconds: int) -> bool:
             """True when a file cannot have changed while it was read.
 
-            Its state must be the same before and after the read, and its modification
-            time must be at least racy_seconds away from the start of the read: a write
-            in the same tick of a coarse clock leaves the time as it was (git's
-            racy-clean rule). A time far in the future counts as clear, because any
-            write would move it back to now.
+            Its state must be the same before and after the read, and the later of its
+            modification and change times must be at least racy_seconds away from the
+            start of the read: a write in the same tick of a coarse clock leaves the
+            times as they were (git's racy-clean rule). The change time counts too
+            because a write that then puts the old modification time back still moves
+            it. A time far in the future counts as clear, because any write would move
+            it back to now.
             """
-            racy = abs(read_started - after.st_mtime_ns / 1e9) < racy_seconds
+            changed_at = max(after.st_mtime_ns, after.st_ctime_ns) / 1e9
+            racy = abs(read_started - changed_at) < racy_seconds
             return unchanged(before, after) and not racy
 
 
@@ -1150,13 +1157,14 @@ services:
             os.utime(file_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-        def delete_tree(parent_fd: int, name: bytes) -> None:
+        def delete_tree(parent_fd: int, name: bytes, progress: Callable[[], None]) -> None:
             """Deletes a folder and everything below it, never following a symlink."""
             folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
             try:
                 for child in listing(folder_fd):
+                    progress()
                     if is_folder(os.stat(child, dir_fd=folder_fd, follow_symlinks=False)):
-                        delete_tree(folder_fd, child)
+                        delete_tree(folder_fd, child, progress)
                     else:
                         os.unlink(child, dir_fd=folder_fd)
             finally:
@@ -1333,7 +1341,7 @@ services:
             def discard(self, folder: Entry, name: bytes, target_fd: int) -> None:
                 recorded = folder.children.pop(name)
                 if is_folder(recorded.source):
-                    delete_tree(target_fd, name)
+                    delete_tree(target_fd, name, self.progress)
                 elif is_copied(recorded.source):
                     os.unlink(name, dir_fd=target_fd)
 
@@ -1493,15 +1501,16 @@ services:
             return True
 
 
-        def finish_folders(folder: Entry, folder_fd: int, path: tuple[bytes, ...]) -> None:
+        def finish_folders(folder: Entry, folder_fd: int, path: tuple[bytes, ...], progress: Callable[[], None]) -> None:
             """Gives every copied folder its source owner, mode and times, deepest first,
             because adding entries to a folder changes its times."""
             try:
                 for name, entry in folder.children.items():
                     if is_folder(entry.source):
+                        progress()
                         child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
                         try:
-                            finish_folders(entry, child_fd, path + (name,))
+                            finish_folders(entry, child_fd, path + (name,), progress)
                         finally:
                             os.close(child_fd)
                 apply_metadata(folder_fd, folder.source)
@@ -1529,13 +1538,16 @@ services:
             return [f"{shown(path)} has {what} {found}, not {wanted}" for what, wanted, found in checks if wanted != found]
 
 
-        def differences_below(folder: Entry, folder_fd: int, path: tuple[bytes, ...]) -> list[str]:
+        def differences_below(
+            folder: Entry, folder_fd: int, path: tuple[bytes, ...], progress: Callable[[], None]
+        ) -> list[str]:
             try:
                 expected = {name for name, entry in folder.children.items() if is_copied(entry.source)}
                 found = set(listing(folder_fd))
                 differences = [f"{shown(path + (name,))} is not in the source" for name in sorted(found - expected)]
                 differences += [f"{shown(path + (name,))} is missing" for name in sorted(expected - found)]
                 for name in sorted(expected & found):
+                    progress()
                     entry = folder.children[name]
                     actual = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
                     actual_target = os.readlink(name, dir_fd=folder_fd) if stat.S_ISLNK(actual.st_mode) else None
@@ -1544,7 +1556,7 @@ services:
                     if is_folder(actual) and not found_here:
                         child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
                         try:
-                            differences += differences_below(entry, child_fd, path + (name,))
+                            differences += differences_below(entry, child_fd, path + (name,), progress)
                         finally:
                             os.close(child_fd)
             except OSError as error:
@@ -1552,13 +1564,13 @@ services:
             return differences
 
 
-        def verify_snapshot(root: Entry, partial_fd: int) -> None:
+        def verify_snapshot(root: Entry, partial_fd: int, progress: Callable[[], None]) -> None:
             """Fails the run unless every entry matches what was recorded when it was copied.
 
             Catches a filesystem that quietly drops owners, modes, times or set-id bits.
             """
             differences = entry_differences(root, os.fstat(partial_fd), None, ())
-            differences += differences_below(root, partial_fd, ())
+            differences += differences_below(root, partial_fd, (), progress)
             if differences:
                 more = f" (and {len(differences) - 3} more)" if len(differences) > 3 else ""
                 raise RunFailed(
@@ -1633,8 +1645,8 @@ services:
                     try:
                         builder = Builder(settings, source_fd, partial_fd, previous_fd, os.fstat(backup_fd), progress, now)
                         root = builder.copy_all()
-                        finish_folders(root, partial_fd, ())
-                        verify_snapshot(root, partial_fd)
+                        finish_folders(root, partial_fd, (), progress)
+                        verify_snapshot(root, partial_fd, progress)
                     finally:
                         if previous_fd is not None:
                             os.close(previous_fd)
@@ -1647,7 +1659,8 @@ services:
 
         def discard_partial(backup_fd: int, failed: RunFailed) -> None:
             try:
-                delete_tree(backup_fd, PARTIAL)
+                # After a failure there is no deadline left to keep moving.
+                delete_tree(backup_fd, PARTIAL, lambda: None)
             except FileNotFoundError:
                 pass  # the run failed before it was created
             except OSError as error:
@@ -1711,7 +1724,7 @@ services:
             os.utime(partial_fd, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-        def publish(backup_fd: int, name: str, summary: RunSummary) -> None:
+        def publish(backup_fd: int, name: str, summary: RunSummary, progress: Callable[[], None]) -> None:
             """Renames .partial to snapshots/<name>: the one step that makes a snapshot exist.
 
             The summary goes inside the tree first, so it never exists without its
@@ -1726,6 +1739,8 @@ services:
                     write_summary(partial_fd, summary)
                 finally:
                     os.close(partial_fd)
+                # The sync can take long on a busy disk; the deadline must cover it.
+                progress()
                 os.sync()
                 snapshots_fd = ensure_folder(backup_fd, SNAPSHOTS)
                 try:
@@ -1737,7 +1752,7 @@ services:
                 raise failure(f"publishing snapshots/{name}", error) from error
 
 
-        def remove_tree(backup_fd: int, relative: bytes) -> None:
+        def remove_tree(backup_fd: int, relative: bytes, progress: Callable[[], None]) -> None:
             """Deletes a tree under the backup folder by first moving it into .trash.
 
             A kill half-way through a delete then never leaves a half-deleted tree under
@@ -1751,23 +1766,23 @@ services:
                     # A unique name, in case an earlier delete of the same tree stopped half-way.
                     trashed = name + b"." + os.urandom(4).hex().encode()
                     os.rename(name, trashed, src_dir_fd=parent_fd, dst_dir_fd=trash_fd)
-                    delete_tree(trash_fd, trashed)
+                    delete_tree(trash_fd, trashed, progress)
                 finally:
                     os.close(trash_fd)
             finally:
                 os.close(parent_fd)
 
 
-        def discard_leftovers(backup_fd: int) -> None:
+        def discard_leftovers(backup_fd: int, progress: Callable[[], None]) -> None:
             """Removes what an interrupted run left behind: .partial and anything in .trash."""
             if lstat_at(PARTIAL, backup_fd) is not None:
-                remove_tree(backup_fd, PARTIAL)
+                remove_tree(backup_fd, PARTIAL, progress)
             trash_fd = open_folder(TRASH, backup_fd)
             if trash_fd is None:
                 return
             try:
                 for name in listing(trash_fd):
-                    delete_tree(trash_fd, name)
+                    delete_tree(trash_fd, name, progress)
             finally:
                 os.close(trash_fd)
 
@@ -1777,22 +1792,26 @@ services:
             return after * 100 < before * (100 - percent)
 
 
-        def counts_shrank(before: dict[str, int], after: dict[str, int], percent: int) -> bool:
-            return shrank(before["entries"], after["entries"], percent) or shrank(before["bytes"], after["bytes"], percent)
+        def folder_shrank(before: dict[str, int], after: dict[str, int], settings: Settings) -> bool:
+            """Each measure is checked only above its own floor, so a small folder holding a big
+            database is still watched by its size, and one of many empty files by its count."""
+            percent = settings.shrink_percent
+            by_entries = before["entries"] >= settings.shrink_min_entries and shrank(
+                before["entries"], after["entries"], percent
+            )
+            by_bytes = before["bytes"] >= settings.shrink_min_bytes and shrank(before["bytes"], after["bytes"], percent)
+            return by_entries or by_bytes
 
 
         def shrink_findings(previous: RunSummary, new: RunSummary, settings: Settings) -> ShrinkFindings:
             percent = settings.shrink_percent
-            whole_tree = counts_shrank(
-                {"entries": previous.entries, "bytes": previous.bytes}, {"entries": new.entries, "bytes": new.bytes}, percent
-            )
+            whole_tree = shrank(previous.entries, new.entries, percent) or shrank(previous.bytes, new.bytes, percent)
             # A folder that is gone altogether counts as shrunk to nothing.
             gone = {"entries": 0, "bytes": 0}
             folders = sorted(
                 name
                 for name, before in previous.folders.items()
-                if before["entries"] >= settings.shrink_min_entries
-                and counts_shrank(before, new.folders.get(name, gone), percent)
+                if folder_shrank(before, new.folders.get(name, gone), settings)
             )
             return ShrinkFindings(folders=folders, whole_tree=whole_tree)
 
@@ -1895,7 +1914,8 @@ services:
             if newest > now:
                 return (
                     f"the clock reads earlier than the newest snapshot, {names[-1]}, so no snapshot is taken "
-                    "until it catches up. Check the host's clock and its time sync"
+                    "until it catches up. Check the host's clock and its time sync. If instead that snapshot was "
+                    f"named while the clock ran ahead, move {names[-1]} out of snapshots/ (needs root) and runs resume"
                 )
             if now - newest > settings.max_age_seconds:
                 return (
@@ -2004,12 +2024,12 @@ services:
                 )
 
 
-        def prepare_backup(backup_fd: int) -> list[str]:
+        def prepare_backup(backup_fd: int, progress: Callable[[], None]) -> list[str]:
             """Makes the backup folder private, removes leftovers, and returns the published snapshots."""
             try:
                 # Snapshots keep other users' files and set-id bits: only root may look inside.
                 os.chmod(backup_fd, 0o700)
-                discard_leftovers(backup_fd)
+                discard_leftovers(backup_fd, progress)
                 return list_snapshots(backup_fd)
             except OSError as error:
                 raise failure("preparing the backup folder", error) from error
@@ -2098,10 +2118,10 @@ services:
             return dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0, run_started=0.0)
 
 
-        def prune(backup_fd: int, state: State, settings: Settings) -> None:
+        def prune(backup_fd: int, state: State, settings: Settings, progress: Callable[[], None]) -> None:
             held = set(state.holds)
             for name in select_prunable(list_snapshots(backup_fd), held, settings.keep_daily, settings.keep_weekly):
-                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode())
+                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode(), progress)
                 log(f"PRUNED: snapshot {name}")
 
 
@@ -2117,7 +2137,7 @@ services:
             settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
         ) -> None:
             check_source(source_fd, backup_fd)
-            names = prepare_backup(backup_fd)
+            names = prepare_backup(backup_fd, progress)
             # Left behind if this process dies mid-run, so the next start can count
             # the run as failed instead of copying, dying and retrying for ever.
             keeper.save(dataclasses.replace(keeper.current, run_started=time.time()), "before the run")
@@ -2130,7 +2150,7 @@ services:
             # last full copy. Should the new snapshot never appear, the hold only keeps
             # an existing snapshot a while longer and runs out by itself.
             keeper.save(state, f"before publishing {name}")
-            publish(backup_fd, name, summary)
+            publish(backup_fd, name, summary, progress)
             log(describe(name, summary))
             if summary.unsettled:
                 folders = ", ".join(shown((os.fsencode(folder),)) for folder in summary.unsettled)
@@ -2138,7 +2158,7 @@ services:
             # Saved before pruning: from here on, a kill is not a failed run.
             keeper.save(state_after_publish(keeper.current, summary), f"after publishing {name}")
             try:
-                prune(backup_fd, keeper.current, settings)
+                prune(backup_fd, keeper.current, settings, progress)
             except OSError as error:
                 raise failure(f"after publishing {name}, pruning old snapshots", error) from error
 

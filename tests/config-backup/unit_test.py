@@ -164,6 +164,7 @@ NUMBER_DEFAULTS = {
     "poll_seconds": 60,
     "shrink_percent": 50,
     "shrink_min_entries": 50,
+    "shrink_min_bytes": 10485760,
     "hold_seconds": 2592000,
     "shrink_alert_seconds": 604800,
     "unsettled_alert_runs": 3,
@@ -358,6 +359,12 @@ class Rules(unittest.TestCase):
             with self.subTest(offset=offset):
                 self.assertFalse(self.script.is_clean(stat_like(), stat_like(), OLD_NS / 1e9 + offset, 2))
 
+    def test_not_clean_when_its_change_time_is_within_the_racy_window(self):
+        # A write that put the old modification time back (touch -d, tar) still moves ctime.
+        read_started = OLD_NS / 1e9 + 3600
+        changed = stat_like(st_ctime_ns=int(read_started * 1e9))
+        self.assertFalse(self.script.is_clean(changed, changed, read_started, 2))
+
     def test_clean_when_modified_far_in_the_future(self):
         # Any write would move the time back to now, so nothing can hide.
         self.assertTrue(self.script.is_clean(stat_like(), stat_like(), OLD_NS / 1e9 - 3600, 2))
@@ -448,6 +455,14 @@ class SnapshotCase(unittest.TestCase):
     def progress(self):
         self.progress_calls += 1
 
+    def later(self):
+        """The time builds read files at: an hour after the fixture was made.
+
+        Every fixture file was just created, so its change time (ctime) is now, and a
+        read within RACY_SECONDS of it does not count as clean.
+        """
+        return time.time() + 3600
+
     def write_at(self, path, content, mode=0o644):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as created:
@@ -502,7 +517,7 @@ class SnapshotCase(unittest.TestCase):
         source_fd = os.open(self.source, os.O_RDONLY | os.O_DIRECTORY)
         backup_fd = os.open(self.backup, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            return self.script.build_snapshot(self.settings, source_fd, backup_fd, previous, self.progress, time.time)
+            return self.script.build_snapshot(self.settings, source_fd, backup_fd, previous, self.progress, self.later)
         finally:
             os.close(source_fd)
             os.close(backup_fd)
@@ -546,7 +561,7 @@ class SnapshotCase(unittest.TestCase):
             os.close(backup_fd)
 
     def publish(self, name, summary):
-        self.at_backup(self.script.publish, name, summary)
+        self.at_backup(self.script.publish, name, summary, self.progress)
 
     def snapshots(self):
         return self.at_backup(self.script.list_snapshots)
@@ -764,9 +779,9 @@ class BuildSnapshot(SnapshotCase):
         self.rich_tree()
         verify = self.script.verify_snapshot
 
-        def altered_then_verified(root, partial_fd):
+        def altered_then_verified(*args):
             os.chmod(self.partial(b"app/config.xml"), 0o666)
-            return verify(root, partial_fd)
+            return verify(*args)
 
         self.script.verify_snapshot = altered_then_verified
         self.assert_failed("app/config.xml", "mode")
@@ -853,6 +868,29 @@ class BuildSnapshot(SnapshotCase):
                 self.assertEqual(summary.unsettled, [])
                 if previous is None:
                     self.keep("2026-12-01_053000")
+
+    def test_progress_is_reported_while_folders_are_finished_and_verified(self):
+        self.rich_tree()
+        phases = []
+        for name in ("finish_folders", "verify_snapshot"):
+            real = getattr(self.script, name)
+
+            def in_phase(*args, real=real, name=name):
+                # finish_folders calls itself through this wrapper; only the outer call ends the phase.
+                outer = self.phase is None
+                self.phase = name
+                try:
+                    return real(*args)
+                finally:
+                    if outer:
+                        self.phase = None
+
+            setattr(self.script, name, in_phase)
+        self.phase = None
+        self.progress = lambda: phases.append(self.phase)
+        self.build()
+        self.assertGreater(phases.count("finish_folders"), 3)
+        self.assertGreater(phases.count("verify_snapshot"), 10)
 
     def test_summary_survives_json_with_names_that_are_not_utf8(self):
         summary = self.script.RunSummary(
@@ -979,6 +1017,16 @@ class Publish(SnapshotCase):
         self.assertTrue(os.path.exists(self.partial(b".config-backup.json")))
         self.assertEqual(self.snapshots(), [])
 
+    def test_progress_is_reported_right_before_the_sync(self):
+        # os.sync() can take long on a busy disk; it must not look like a stall.
+        self.rich_tree()
+        summary = self.build()
+        events = []
+        self.progress = lambda: events.append("progress")
+        self.hook(sync=lambda: events.append("sync"))
+        self.publish(self.NAME, summary)
+        self.assertEqual(events, ["progress", "sync"])
+
     def test_only_folders_with_snapshot_names_count(self):
         os.makedirs(self.snapshot("2026-12-03_053000"))
         os.mkdir(self.snapshot("2026-12-01"))
@@ -1023,7 +1071,7 @@ class RemoveTree(SnapshotCase):
 
     def test_removing_a_snapshot_leaves_the_files_it_shares_with_another(self):
         newer = manifest(self.snapshot("2026-12-02_053000"))
-        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000")
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
         self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
         self.assertEqual(manifest(self.snapshot("2026-12-02_053000")), newer)
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
@@ -1035,16 +1083,25 @@ class RemoveTree(SnapshotCase):
 
         self.hook(rename=rename)
         with self.assertRaises(Killed):
-            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000")
+            self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
         self.assertEqual(self.snapshots(), ["2026-12-02_053000"])
         self.assertEqual(len(os.listdir(os.path.join(self.backup, b".trash"))), 1)
         self.script.os = os
-        self.at_backup(self.script.discard_leftovers)
+        self.at_backup(self.script.discard_leftovers, self.progress)
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
+
+    def test_progress_is_reported_while_deleting(self):
+        entries = len(manifest(self.snapshot("2026-12-01_053000")))
+        os.makedirs(self.partial(b"half/copied"))
+        self.at_backup(self.script.remove_tree, b"snapshots/2026-12-01_053000", self.progress)
+        self.assertGreaterEqual(self.progress_calls, entries - 1)
+        self.progress_calls = 0
+        self.at_backup(self.script.discard_leftovers, self.progress)
+        self.assertGreaterEqual(self.progress_calls, 2)
 
     def test_leftovers_of_an_interrupted_run_are_removed(self):
         os.makedirs(self.partial(b"half/copied"))
-        self.at_backup(self.script.discard_leftovers)
+        self.at_backup(self.script.discard_leftovers, self.progress)
         self.assertFalse(os.path.lexists(self.partial()))
         self.assertEqual(self.snapshots(), ["2026-12-01_053000", "2026-12-02_053000"])
 
@@ -1106,6 +1163,16 @@ class Shrink(unittest.TestCase):
         before = summary_with(self.script, folders={"app": {"entries": 1000, "bytes": 10}})
         after = summary_with(self.script, folders={"app": {"entries": 400, "bytes": 10}})
         self.assertEqual(self.findings(before, after).folders, ["app"])
+
+    def test_a_folder_with_few_entries_that_lost_most_of_its_bytes(self):
+        before = summary_with(self.script, folders={"db": {"entries": 4, "bytes": 200 * 2**20}})
+        after = summary_with(self.script, folders={"db": {"entries": 4, "bytes": 20 * 2**20}})
+        self.assertEqual(self.findings(before, after).folders, ["db"])
+
+    def test_bytes_under_their_own_floor_are_not_checked(self):
+        before = summary_with(self.script, folders={"app": {"entries": 900, "bytes": 5 * 2**20}})
+        after = summary_with(self.script, folders={"app": {"entries": 900, "bytes": 0}})
+        self.assertEqual(self.findings(before, after).folders, [])
 
     def test_small_folders_are_not_checked(self):
         before = summary_with(self.script, folders={"tiny": {"entries": 30, "bytes": 10}})
@@ -1254,6 +1321,7 @@ class Health(unittest.TestCase):
         problems = self.problems(names=["2026-12-04_053000"])
         self.assertEqual(len(problems), 1)
         self.assertIn("clock", problems[0])
+        self.assertIn("move 2026-12-04_053000 out of snapshots/", problems[0])
 
     def test_disabled_is_never_a_problem(self):
         settings = self.script.parse_settings(compose_environment())
@@ -1271,9 +1339,13 @@ class Health(unittest.TestCase):
 
 
 class RunCase(SnapshotCase):
-    """A snapshot case with a fake clock and a deadline file of its own."""
+    """A snapshot case with a fake clock and a deadline file of its own.
 
-    START = "2026-12-03 05:30:00"
+    The fake clock is years away from the real one, which sets every file's change
+    time (ctime): a run would otherwise see each fixture file as just changed.
+    """
+
+    START = "2021-12-03 05:30:00"
 
     def setUp(self):
         super().setUp()
@@ -1315,7 +1387,7 @@ class RunOnce(RunCase):
     def test_a_run_publishes_and_saves_its_state(self):
         self.rich_tree()
         self.run_once()
-        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+        self.assertEqual(self.snapshots(), [self.name()])
         self.assertEqual(self.state.last_failure, "")
         self.assertEqual(self.at_backup(self.script.load_state), self.state)
         self.assertEqual(len(self.lines("PUBLISHED")), 1)
@@ -1329,7 +1401,7 @@ class RunOnce(RunCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.backup).st_mode), 0o700)
         self.assertFalse(os.path.lexists(self.partial()))
         self.assertEqual(os.listdir(os.path.join(self.backup, b".trash")), [])
-        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+        self.assertEqual(self.snapshots(), [self.name()])
 
     def test_failure_is_recorded_then_cleared_by_the_next_success(self):
         self.run_once()  # the source is still empty
@@ -1341,7 +1413,7 @@ class RunOnce(RunCase):
         self.clock.advance(3600)
         self.run_once()
         self.assertEqual(self.state.last_failure, "")
-        self.assertEqual(self.snapshots(), ["2026-12-03_063000"])
+        self.assertEqual(self.snapshots(), [self.script.snapshot_name(local(self.START) + 3600)])
 
     def test_a_bug_is_recorded_as_a_failure_instead_of_escaping(self):
         self.rich_tree()
@@ -1413,6 +1485,22 @@ class RunOnce(RunCase):
         self.run_once()
         self.assertEqual(self.snapshots(), [self.name(5)])
         self.assertEqual(self.state.holds, {})
+
+    def test_progress_is_reported_while_pruning(self):
+        self.first_night_then_shrink()
+        for number in range(8):
+            self.write(b"app/file-%d" % number)
+        self.clock.advance(4 * 86400)
+        prunes = []
+        remove_tree = self.script.remove_tree
+
+        def remove_tree_watched(backup_fd, relative, progress):
+            prunes.append(progress)
+            return remove_tree(backup_fd, relative, progress)
+
+        self.script.remove_tree = remove_tree_watched
+        self.run_once()
+        self.assertEqual(len(prunes), 1)
 
     def test_the_held_line_says_what_shrank_and_since_when(self):
         self.first_night_then_shrink()
@@ -1549,12 +1637,12 @@ class RunOnce(RunCase):
     def test_progress_does_not_report_healthy_when_a_problem_was_present(self):
         self.rich_tree()
         self.run_once(healthy=False)
-        self.assertEqual(self.snapshots(), ["2026-12-03_053000"])
+        self.assertEqual(self.snapshots(), [self.name()])
         self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
 
 
 class Loop(RunCase):
-    START = "2026-12-03 04:00:00"
+    START = "2021-12-03 04:00:00"
 
     def setUp(self):
         super().setUp()
@@ -1640,7 +1728,7 @@ class Loop(RunCase):
         self.poll(after=899)
         self.assertEqual(self.snapshots(), [])
         self.poll(after=1)
-        self.assertEqual(self.snapshots(), ["2026-12-03_041500"])
+        self.assertEqual(self.snapshots(), ["2021-12-03_041500"])
 
     def test_after_a_failure_the_next_attempt_waits_the_retry_time(self):
         attempts = []
@@ -1668,7 +1756,7 @@ class Loop(RunCase):
     def test_runs_on_the_same_filesystem_but_reports_unhealthy(self):
         self.script.same_filesystem = lambda source_fd, backup_fd: True
         self.poll(after=900)
-        self.assertEqual(self.snapshots(), ["2026-12-03_041500"])
+        self.assertEqual(self.snapshots(), ["2021-12-03_041500"])
         self.assertFalse(os.path.exists(self.script.HEALTH_FILE))
         self.assertEqual(len(self.lines("UNHEALTHY")), 1)
 
