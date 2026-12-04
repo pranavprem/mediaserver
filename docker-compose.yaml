@@ -569,6 +569,2123 @@ services:
         if __name__ == "__main__":
             main()
 
+  # ─── Config snapshots ───
+  # Every night copies the whole config folder (CONFIG_ROOT) into a dated
+  # snapshot under CONFIG_BACKUP_ROOT, which belongs on a different disk.
+  # Files unchanged since the previous snapshot are hardlinked to it, so each
+  # night costs only what changed. Keeps 7 daily and 4 weekly snapshots. The
+  # apps keep running during the copy; the README section "Config snapshots"
+  # explains what that means for live databases and how to restore.
+  #
+  # Idles (healthy, copies nothing) while CONFIG_BACKUP_ROOT is empty. Set it
+  # to an absolute host path: a bare word makes Compose reject the whole file.
+  #
+  # Runs as root because the config folder holds files of many owners that
+  # only their owner can read, and a restorable copy keeps every owner and
+  # mode. Every capability is dropped except the four that needs:
+  # DAC_OVERRIDE (read and delete other users' files), CHOWN (set owners),
+  # FOWNER (set modes and times on, and hardlink, files it does not own) and
+  # FSETID (keep set-id bits, which are otherwise dropped without an error).
+  # It has no network, a read-only root filesystem and no Docker socket, and
+  # the config folder is mounted read-only. It can read every secret in there.
+  config-backup:
+    image: python:3.13-alpine
+    container_name: config-backup
+    user: "0:0"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+      - FSETID
+    network_mode: none
+    mem_limit: 512m
+    pids_limit: 64
+    environment:
+      # The host path again, as text, so the script can refuse a relative one
+      # (Compose would mount it inside the deploy checkout). Empty: disabled.
+      - BACKUP_ROOT_SETTING=${CONFIG_BACKUP_ROOT:-}
+      # Local time of day (HH:MM) after which the night's snapshot is due.
+      - BACKUP_TIME=${CONFIG_BACKUP_TIME:-05:30}
+      - TZ=${TZ}
+      - KEEP_DAILY=7
+      # The newest snapshot of each of this many most recent ISO weeks.
+      - KEEP_WEEKLY=4
+      # Walks over a folder after its copy, looking for changes made meanwhile.
+      - SETTLE_PASSES=5
+      # A file only counts as unchanged during its copy if its modification
+      # time is at least this far from the start of the read (git's
+      # racy-clean rule: a coarse clock can hide a write in the same tick).
+      - RACY_SECONDS=2
+      - MAX_RUN_SECONDS=21600
+      # Unhealthy when the newest snapshot is older than this (36 hours).
+      - MAX_AGE_SECONDS=129600
+      - RETRY_SECONDS=3600
+      # A redeploy restarts every app at once; let them settle first.
+      - STARTUP_DELAY_SECONDS=900
+      - POLL_SECONDS=60
+      # A drop of more than this share of entries or bytes since the previous
+      # snapshot holds that snapshot for HOLD_SECONDS (30 days). For the whole
+      # tree, the container also reports unhealthy for SHRINK_ALERT_SECONDS.
+      - SHRINK_PERCENT=50
+      # A top-level folder's entry count is shrink-checked only from this many
+      # entries, and its size only from this many bytes (10 MiB).
+      - SHRINK_MIN_ENTRIES=50
+      - SHRINK_MIN_BYTES=10485760
+      - HOLD_SECONDS=2592000
+      - SHRINK_ALERT_SECONDS=604800
+      # Unhealthy once the same folder changed throughout this many runs in a row.
+      - UNSETTLED_ALERT_RUNS=3
+      # The run fails if free space on the backup disk drops below this.
+      - MIN_FREE_MB=2048
+    volumes:
+      - ${CONFIG_ROOT}:/source:ro
+      - ${CONFIG_BACKUP_ROOT:-config-backup}:/backup
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      # The script keeps pushing this deadline forward while nothing is wrong,
+      # and during a run whenever the copy makes progress. It lapses when the
+      # script stops, a run stalls, or one of the problems the log names
+      # (overdue, failed, same disk, unsettled, shrunk, clock behind, bad
+      # setting) is present.
+      test: ["CMD-SHELL", "[ \"$$(date +%s)\" -lt \"$$(cat /tmp/healthy-until)\" ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 1
+      start_period: 60s
+    # Inline because Portainer deploys this file alone; tests/config-backup
+    # runs it. Standard library only, and no dollar signs (Compose would read
+    # them as variables).
+    entrypoint: ["python3", "-u", "-c"]
+    command:
+      - |
+        import dataclasses
+        import datetime
+        import errno
+        import json
+        import os
+        import re
+        import resource
+        import signal
+        import stat
+        import sys
+        import time
+        from collections.abc import Callable, Mapping
+        from typing import NamedTuple
+
+        SOURCE = "/source"
+        BACKUP = "/backup"
+        HEALTH_FILE = "/tmp/healthy-until"
+        NAME_FORMAT = "%Y-%m-%d_%H%M%S"
+        PARTIAL = b".partial"
+        SNAPSHOTS = b"snapshots"
+        TRASH = b".trash"
+        STATE_FILE = b"state.json"
+        # Inside each snapshot, beside the top-level folders it describes.
+        SUMMARY_FILE = b".config-backup.json"
+        # Everything this service ever puts at the top of the backup folder. Anything
+        # else means the folder is not dedicated to it, and nothing is written there.
+        OWN_ENTRIES = frozenset({SNAPSHOTS, PARTIAL, TRASH, STATE_FILE, STATE_FILE + b".tmp"})
+        # How many unexpected entries a log line names, and how much of each name.
+        SHOWN_ENTRIES = 3
+        SHOWN_NAME_BYTES = 40
+        # Every copy is written under a random name and renamed into place, so no
+        # name in a snapshot tree is ever opened for writing.
+        TEMPORARY_PREFIX = b".config-backup-"
+        DAY_SECONDS = 86400
+        MEGABYTE = 1024 * 1024
+        CHUNK_BYTES = MEGABYTE
+        PROGRESS_BYTES = 64 * MEGABYTE
+        # Seconds before each settle walk; the last one repeats.
+        SETTLE_WAITS = (1, 2, 4, 8)
+        # Deepest folder level the walk follows. Each level takes three Python frames
+        # and three open handles while the walk is below it.
+        MAX_FOLDER_DEPTH = 1000
+        RECURSION_LIMIT = 4 * MAX_FOLDER_DEPTH
+        OPEN_FILES_NEEDED = 3 * MAX_FOLDER_DEPTH + 256
+        # Paths with more levels are shortened in log lines.
+        SHOWN_LEVELS = 8
+        FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        # O_NONBLOCK: an entry swapped for a fifo after it was listed would
+        # otherwise block the open until something writes to the fifo.
+        READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        # What must match between two looks at a source entry for it to count as
+        # unchanged. ctime catches a write that kept size and modification time.
+        STATE_FIELDS = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns")
+        DISK_FULL = "The disk is full. Free up space on the backup disk or point CONFIG_BACKUP_ROOT at a bigger one"
+        REFUSED = "Even root was refused. Check that the service still has its four capabilities (cap_add)"
+        TOO_MANY_OPEN = (
+            "Too many files are open at once, which happens with folders nested very deep. Remove that chain of "
+            "folders, or raise the container's open-file limit (ulimits nofile)"
+        )
+        ERROR_ADVICE = {
+            errno.ENOSPC: DISK_FULL,
+            errno.EDQUOT: DISK_FULL,
+            errno.EROFS: "The filesystem is read-only, which usually means the kernel found errors on it. Check the disk",
+            errno.EIO: "The disk reported a read or write error. Check the health of both disks",
+            errno.EACCES: REFUSED,
+            errno.EPERM: REFUSED,
+            errno.EMFILE: TOO_MANY_OPEN,
+            errno.ENFILE: TOO_MANY_OPEN,
+        }
+        DEFAULT_ADVICE = "Check the disks and the messages above; the run is retried automatically"
+        TIME_OF_DAY = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
+        WHOLE_NUMBER = re.compile(r"[0-9]+")
+        NUMBER_SETTINGS = (
+            "KEEP_DAILY",
+            "KEEP_WEEKLY",
+            "SETTLE_PASSES",
+            "RACY_SECONDS",
+            "MAX_RUN_SECONDS",
+            "MAX_AGE_SECONDS",
+            "RETRY_SECONDS",
+            "STARTUP_DELAY_SECONDS",
+            "POLL_SECONDS",
+            "SHRINK_PERCENT",
+            "SHRINK_MIN_ENTRIES",
+            "SHRINK_MIN_BYTES",
+            "HOLD_SECONDS",
+            "SHRINK_ALERT_SECONDS",
+            "UNSETTLED_ALERT_RUNS",
+            "MIN_FREE_MB",
+        )
+
+
+        class SettingsError(Exception):
+            """A setting in the service's environment is missing or invalid."""
+
+
+        class RunFailed(Exception):
+            """A run could not produce a complete snapshot. The message says why and what to do."""
+
+
+        class ForeignFolder(RunFailed):
+            """The backup folder holds entries this service did not make; nothing may be written there."""
+
+
+        class Stopped(BaseException):
+            """SIGTERM or SIGINT arrived.
+
+            Raised from the signal handler so that a run stops at once instead of
+            being killed mid-step later; whatever it leaves behind is removed at
+            the next start.
+            """
+
+
+        @dataclasses.dataclass(frozen=True)
+        class Settings:
+            root: str
+            hour: int
+            minute: int
+            keep_daily: int
+            keep_weekly: int
+            settle_passes: int
+            racy_seconds: int
+            max_run_seconds: int
+            max_age_seconds: int
+            retry_seconds: int
+            startup_delay_seconds: int
+            poll_seconds: int
+            shrink_percent: int
+            shrink_min_entries: int
+            shrink_min_bytes: int
+            hold_seconds: int
+            shrink_alert_seconds: int
+            unsettled_alert_runs: int
+            min_free_mb: int
+
+            @property
+            def enabled(self) -> bool:
+                return self.root != ""
+
+
+        class Recorded(NamedTuple):
+            """The parts of a stat result the script uses, under the same names.
+
+            One is kept per entry for the whole run; at about 520 bytes per entry
+            against 860 for os.stat_result, the same mem_limit holds a far larger tree.
+            """
+
+            st_mode: int
+            st_ino: int
+            st_dev: int
+            st_nlink: int
+            st_uid: int
+            st_gid: int
+            st_size: int
+            st_atime_ns: int
+            st_mtime_ns: int
+            st_ctime_ns: int
+
+            @classmethod
+            def of(cls, info: os.stat_result) -> "Recorded":
+                return cls(*(getattr(info, field) for field in cls._fields))
+
+
+        # What the helpers below compare: a fresh stat result or a recorded one.
+        StatLike = os.stat_result | Recorded
+
+
+        @dataclasses.dataclass(frozen=True, slots=True)
+        class Entry:
+            """One name in the snapshot being built, and the source state its copy reflects."""
+
+            source: Recorded
+            # Bytes written; differs from source.st_size if the file grew while it was read.
+            size: int = 0
+            # False when the source changed while it was read: the next settle walk redoes it.
+            clean: bool = True
+            # Hardlinked to the previous snapshot's copy instead of copied.
+            linked: bool = False
+            target: bytes | None = None
+            children: dict[bytes, "Entry"] | None = None
+
+
+        @dataclasses.dataclass(frozen=True)
+        class RunSummary:
+            """What one run copied. Stored inside the snapshot it describes."""
+
+            entries: int
+            bytes: int
+            copied_files: int
+            linked_files: int
+            skipped_special: int
+            # Per top-level entry. A name that is not UTF-8 is kept the way
+            # os.fsdecode gives it (surrogate escapes), which JSON carries as is.
+            folders: dict[str, dict[str, int]]
+            unsettled: list[str]
+            started: float
+            seconds: float
+            # Source paths that were deliberately not copied; the log says why.
+            left_out: list[str] = dataclasses.field(default_factory=list)
+            # Compared with the previous snapshot: top-level folders, and whether the
+            # whole tree, that lost more than SHRINK_PERCENT of their entries or bytes.
+            shrunk_folders: list[str] = dataclasses.field(default_factory=list)
+            whole_tree_shrunk: bool = False
+            # Names hardlinked to a file in another top-level folder that changed after
+            # that folder was copied, so stored as separate files.
+            split_hardlinks: int = 0
+
+            def to_json(self) -> str:
+                return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
+
+            @classmethod
+            def from_json(cls, text: str) -> "RunSummary":
+                summary = cls(**known_fields(cls, json.loads(text)))
+                if not summary.well_formed():
+                    raise ValueError("a field has the wrong type")
+                return summary
+
+            def well_formed(self) -> bool:
+                counts = (
+                    self.entries,
+                    self.bytes,
+                    self.copied_files,
+                    self.linked_files,
+                    self.skipped_special,
+                    self.split_hardlinks,
+                )
+                return (
+                    all(isinstance(count, int) for count in counts)
+                    and isinstance(self.folders, dict)
+                    and all(
+                        isinstance(name, str) and mapping_of(folder, int) and {"entries", "bytes"} <= folder.keys()
+                        for name, folder in self.folders.items()
+                    )
+                    and all(list_of(names, str) for names in (self.unsettled, self.left_out, self.shrunk_folders))
+                    and isinstance(self.started, (int, float))
+                    and isinstance(self.seconds, (int, float))
+                    and isinstance(self.whole_tree_shrunk, bool)
+                )
+
+
+        @dataclasses.dataclass(frozen=True)
+        class ShrinkFindings:
+            # Top-level folders that lost more than SHRINK_PERCENT of their entries or bytes.
+            folders: list[str]
+            whole_tree: bool
+
+
+        @dataclasses.dataclass(frozen=True)
+        class State:
+            """What the service remembers between runs and restarts, kept in state.json.
+
+            Advisory: losing it loses holds and streaks, never a snapshot.
+            """
+
+            # Snapshot name: the time until which prune must keep it.
+            holds: dict[str, float] = dataclasses.field(default_factory=dict)
+            # Top-level folder: how many runs in a row it did not settle.
+            unsettled_streaks: dict[str, int] = dataclasses.field(default_factory=dict)
+            # After a whole-tree shrink: unhealthy until then, naming the snapshot
+            # that holds the last full copy.
+            whole_tree_shrink_until: float = 0.0
+            last_full_snapshot: str = ""
+            # Why the last run failed; cleared by the next run that succeeds.
+            last_failure: str = ""
+            last_failure_at: float = 0.0
+            # When the run in progress started; 0 when none is. Still set at a start
+            # means the previous run was killed (an out-of-memory kill leaves no
+            # other trace).
+            run_started: float = 0.0
+
+            def to_json(self) -> str:
+                return json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True)
+
+            @classmethod
+            def from_json(cls, text: str) -> "State":
+                state = cls(**known_fields(cls, json.loads(text)))
+                if not state.well_formed():
+                    raise ValueError("a field has the wrong type")
+                return state
+
+            def well_formed(self) -> bool:
+                numbers = (int, float)
+                return (
+                    mapping_of(self.holds, numbers)
+                    and mapping_of(self.unsettled_streaks, int)
+                    and isinstance(self.whole_tree_shrink_until, numbers)
+                    and isinstance(self.last_full_snapshot, str)
+                    and isinstance(self.last_failure, str)
+                    and isinstance(self.last_failure_at, numbers)
+                    and isinstance(self.run_started, numbers)
+                )
+
+
+        def known_fields(cls: type, data: object) -> dict:
+            """The fields of a saved object that this version knows.
+
+            Others are ignored, so a rollback to an older compose file does not lose the
+            saved holds, and a field removed later does not make old summaries unreadable.
+            """
+            if not isinstance(data, dict):
+                raise TypeError("it is not a JSON object")
+            names = {field.name for field in dataclasses.fields(cls)}
+            return {key: value for key, value in data.items() if key in names}
+
+
+        def list_of(value: object, kind: type) -> bool:
+            return isinstance(value, list) and all(isinstance(item, kind) for item in value)
+
+
+        def mapping_of(value: object, kinds: type | tuple[type, ...]) -> bool:
+            return isinstance(value, dict) and all(
+                isinstance(key, str) and isinstance(item, kinds) for key, item in value.items()
+            )
+
+
+        def log(message: str) -> None:
+            print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, flush=True)
+
+
+        def setting(environ: Mapping[str, str], key: str) -> str:
+            try:
+                return environ[key]
+            except KeyError:
+                raise SettingsError(
+                    f"{key} is missing from the config-backup environment. "
+                    "Restore the service definition from the repository's docker-compose.yaml"
+                ) from None
+
+
+        def parse_number(environ: Mapping[str, str], key: str) -> int:
+            value = setting(environ, key)
+            if not WHOLE_NUMBER.fullmatch(value) or int(value) == 0:
+                raise SettingsError(
+                    f"{key} is {value!r}; it must be a whole number greater than 0. "
+                    "Fix it in the config-backup environment in docker-compose.yaml"
+                )
+            return int(value)
+
+
+        def parse_settings(environ: Mapping[str, str]) -> Settings:
+            root = setting(environ, "BACKUP_ROOT_SETTING")
+            if root and not root.startswith("/"):
+                raise SettingsError(
+                    f"CONFIG_BACKUP_ROOT is {root!r}, which is not an absolute path. Docker puts a "
+                    "relative path inside the deploy's checkout, not on the disk you meant. Set it to "
+                    "an absolute path such as /path/to/config-snapshots, or empty it to turn snapshots off, "
+                    "and redeploy"
+                )
+            time_of_day = TIME_OF_DAY.fullmatch(setting(environ, "BACKUP_TIME"))
+            if time_of_day is None:
+                raise SettingsError(
+                    f"CONFIG_BACKUP_TIME is {environ['BACKUP_TIME']!r}; it must be a local time of day "
+                    "written HH:MM, for example 05:30. Fix it in the stack environment and redeploy"
+                )
+            numbers = {key.lower(): parse_number(environ, key) for key in NUMBER_SETTINGS}
+            return Settings(root=root, hour=int(time_of_day[1]), minute=int(time_of_day[2]), **numbers)
+
+
+        def snapshot_name(moment: float) -> str:
+            return time.strftime(NAME_FORMAT, time.localtime(moment))
+
+
+        def snapshot_time(name: str) -> float | None:
+            """When a snapshot was taken, read from its name; None for any other name."""
+            try:
+                parsed = time.strptime(name, NAME_FORMAT)
+            except ValueError:
+                return None
+            # strptime also takes unpadded numbers; only names this script writes count.
+            if time.strftime(NAME_FORMAT, parsed) != name:
+                return None
+            return time.mktime(parsed)
+
+
+        def local_time(year: int, month: int, day: int, hour: int, minute: int) -> float:
+            # isdst -1 lets the C library work out summer or standard time for that
+            # date; mktime also rolls day 0 over to the end of the month before.
+            return time.mktime((year, month, day, hour, minute, 0, 0, 0, -1))
+
+
+        def last_scheduled(now: float, hour: int, minute: int) -> float:
+            """The most recent moment, at or before now, when the local clock read hour:minute."""
+            today = time.localtime(now)
+            scheduled = local_time(today.tm_year, today.tm_mon, today.tm_mday, hour, minute)
+            if scheduled > now:
+                scheduled = local_time(today.tm_year, today.tm_mon, today.tm_mday - 1, hour, minute)
+            return scheduled
+
+
+        def next_scheduled(moment: float, hour: int, minute: int) -> float:
+            """The first moment after this one when the local clock reads hour:minute."""
+            day = time.localtime(last_scheduled(moment, hour, minute))
+            return local_time(day.tm_year, day.tm_mon, day.tm_mday + 1, hour, minute)
+
+
+        def is_due(now: float, names: list[str], settings: Settings) -> bool:
+            if not names:
+                return True
+            newest = snapshot_time(names[-1])
+            if newest > now:
+                # The clock was set back (time sync after a boot). Wait for it to pass
+                # the newest snapshot rather than take one that would sort before it.
+                return False
+            return newest < last_scheduled(now, settings.hour, settings.minute)
+
+
+        def next_name(now: float, names: list[str]) -> str:
+            """A name for a snapshot taken now that is new and sorts after every existing one."""
+            moment = int(now)
+            if names:
+                moment = max(moment, int(snapshot_time(names[-1])) + 1)
+            name = snapshot_name(moment)
+            # In the hour that repeats when clocks go back, local names repeat too.
+            while names and name <= names[-1]:
+                moment += 1
+                name = snapshot_name(moment)
+            return name
+
+
+        def is_folder(info: StatLike) -> bool:
+            return stat.S_ISDIR(info.st_mode)
+
+
+        def is_copied(info: StatLike) -> bool:
+            """Folders, files and symlinks are copied; fifos, sockets and devices are skipped."""
+            return stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+
+
+        def same_kind(first: StatLike, second: StatLike) -> bool:
+            return stat.S_IFMT(first.st_mode) == stat.S_IFMT(second.st_mode)
+
+
+        def same_inode(first: StatLike, second: StatLike) -> bool:
+            return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+        def unchanged(recorded: StatLike, current: StatLike) -> bool:
+            return all(getattr(recorded, field) == getattr(current, field) for field in STATE_FIELDS)
+
+
+        def link_or_copy(source: os.stat_result, previous: os.stat_result | None) -> str:
+            """Returns "link" when the previous snapshot already holds this exact regular file, else "copy"."""
+            if previous is None or not stat.S_ISREG(source.st_mode):
+                return "copy"
+            same = (
+                source.st_mode == previous.st_mode
+                and source.st_size == previous.st_size
+                and source.st_mtime_ns == previous.st_mtime_ns
+                and source.st_uid == previous.st_uid
+                and source.st_gid == previous.st_gid
+            )
+            return "link" if same else "copy"
+
+
+        def is_clean(before: os.stat_result, after: os.stat_result, read_started: float, racy_seconds: int) -> bool:
+            """True when a file cannot have changed while it was read.
+
+            Its state must be the same before and after the read, and the later of its
+            modification and change times must be at least racy_seconds away from the
+            start of the read: a write in the same tick of a coarse clock leaves the
+            times as they were (git's racy-clean rule). The change time counts too
+            because a write that then puts the old modification time back still moves
+            it. A time far in the future counts as clear, because any write would move
+            it back to now.
+            """
+            changed_at = max(after.st_mtime_ns, after.st_ctime_ns) / 1e9
+            racy = abs(read_started - changed_at) < racy_seconds
+            return unchanged(before, after) and not racy
+
+
+        def shown(path: tuple[bytes, ...]) -> str:
+            """A path for a log line. Bytes that are not UTF-8 and control characters are
+            escaped, so a file name cannot forge or split a line; a very deep path keeps
+            its top-level folder and its last levels."""
+            if len(path) > SHOWN_LEVELS:
+                return f"{shown(path[:2])}/.../{shown(path[-2:])} ({len(path)} levels deep)"
+            text = b"/".join(path).decode("utf-8", "backslashreplace") or "."
+            return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+
+
+        def failure(what: str, error: OSError) -> RunFailed:
+            """A RunFailed for an OSError: what was being done, the error, and advice for that error."""
+            code = errno.errorcode.get(error.errno, str(error.errno))
+            advice = ERROR_ADVICE.get(error.errno, DEFAULT_ADVICE)
+            return RunFailed(f"{what} failed: {error.strerror} ({code}). {advice}")
+
+
+        def listing(folder_fd: int) -> list[bytes]:
+            return sorted(os.fsencode(name) for name in os.listdir(folder_fd))
+
+
+        def lstat_at(name: bytes, folder_fd: int) -> os.stat_result | None:
+            """The entry's own state, never a symlink's target; None once it is gone."""
+            try:
+                return os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+
+
+        def open_folder(name: bytes, parent_fd: int, expected: os.stat_result | None = None) -> int | None:
+            """A handle on a folder, never through a symlink.
+
+            None when it is gone, is no longer a folder, or (given expected) is no
+            longer the folder that was listed. O_NOFOLLOW turns a symlink into
+            ENOTDIR or ELOOP instead of following it.
+            """
+            try:
+                folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None
+                raise
+            if expected is not None and not same_inode(os.fstat(folder_fd), expected):
+                os.close(folder_fd)
+                return None
+            return folder_fd
+
+
+        def open_source_file(name: bytes, folder_fd: int, expected: os.stat_result) -> int | None:
+            """A handle for reading a regular file; None when it is gone or is no longer that file."""
+            try:
+                file_fd = os.open(name, READ_FLAGS, dir_fd=folder_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    return None
+                raise
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode) or not same_inode(info, expected):
+                os.close(file_fd)
+                return None
+            return file_fd
+
+
+        def open_path(root_fd: int, path: tuple[bytes, ...]) -> int:
+            """A new handle on a folder below root_fd, one name at a time and never through a symlink."""
+            folder_fd = os.dup(root_fd)
+            for name in path:
+                try:
+                    child = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                finally:
+                    os.close(folder_fd)
+                folder_fd = child
+            return folder_fd
+
+
+        def ensure_folder(parent_fd: int, name: bytes) -> int:
+            """A handle on a folder of this service's own, created (root only, 0700) if missing."""
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass  # created by an earlier run
+            return os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+
+
+        def temporary_name() -> bytes:
+            return TEMPORARY_PREFIX + os.urandom(8).hex().encode()
+
+
+        def rename_into_place(temporary: bytes, name: bytes, folder_fd: int) -> None:
+            """Renames a new copy over the old one.
+
+            When both names are already links to the same file the rename does nothing
+            and leaves the temporary name behind (POSIX), as when an unchanged file is
+            linked to the same previous copy again; it is then removed instead.
+            """
+            os.rename(temporary, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            if lstat_at(temporary, folder_fd) is not None:
+                os.unlink(temporary, dir_fd=folder_fd)
+
+
+        def write_all(file_fd: int, data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(file_fd, view) :]
+
+
+        def apply_metadata(file_fd: int, info: os.stat_result) -> None:
+            """Owner, mode and times from the source, set through a handle on the copy.
+
+            The owner goes first because changing it clears set-id bits; the times go
+            last because nothing after them may write to the copy.
+            """
+            os.chown(file_fd, info.st_uid, info.st_gid)
+            os.chmod(file_fd, stat.S_IMODE(info.st_mode))
+            os.utime(file_fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+        def live_folder_reached(path: tuple[bytes, ...]) -> RunFailed:
+            return RunFailed(
+                f"{shown(path)} in the backup folder is the live config folder (CONFIG_ROOT points into the "
+                "backup folder), so it was neither moved nor deleted, and nothing below it was touched. Point "
+                "CONFIG_ROOT back at the live config folder; a snapshot must be copied out with cp -a, never used "
+                "as the live config folder"
+            )
+
+
+        def delete_tree(
+            parent_fd: int, name: bytes, live: StatLike, progress: Callable[[], None], path: tuple[bytes, ...]
+        ) -> None:
+            """Deletes a folder and everything below it, never following a symlink.
+
+            Never enters or removes the live config folder: should it sit anywhere
+            below, the run fails naming it, whatever (a) the start-up check let through.
+            """
+            info = lstat_at(name, parent_fd)
+            if info is not None and same_inode(info, live):
+                raise live_folder_reached(path)
+            folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            try:
+                for child in listing(folder_fd):
+                    progress()
+                    if is_folder(os.stat(child, dir_fd=folder_fd, follow_symlinks=False)):
+                        delete_tree(folder_fd, child, live, progress, path + (child,))
+                    else:
+                        os.unlink(child, dir_fd=folder_fd)
+            finally:
+                os.close(folder_fd)
+            os.rmdir(name, dir_fd=parent_fd)
+
+
+        def find_folder(
+            parent_fd: int, name: bytes, wanted: StatLike, progress: Callable[[], None], path: tuple[bytes, ...]
+        ) -> tuple[bytes, ...] | None:
+            """Where the folder wanted is, at or below parent_fd/name; read only, never through a symlink."""
+            info = lstat_at(name, parent_fd)
+            if info is None or not is_folder(info):
+                return None
+            if same_inode(info, wanted):
+                return path
+            folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+            try:
+                with os.scandir(folder_fd) as entries:
+                    folders = [os.fsencode(entry.name) for entry in entries if entry.is_dir(follow_symlinks=False)]
+                for child in folders:
+                    progress()
+                    found = find_folder(folder_fd, child, wanted, progress, path + (child,))
+                    if found is not None:
+                        return found
+            finally:
+                os.close(folder_fd)
+            return None
+
+
+        class Builder:
+            """Copies the source into .partial and keeps the copy in line with it while apps write.
+
+            Each top-level entry gets a copy pass and then settle walks until one walk
+            finds nothing to redo. Anything redone is written under a temporary name and
+            renamed over the old copy, so a file linked from the previous snapshot is
+            replaced in this tree and never changed.
+            """
+
+            def __init__(
+                self,
+                settings: Settings,
+                source_fd: int,
+                partial_fd: int,
+                previous_fd: int | None,
+                backup: os.stat_result,
+                progress: Callable[[], None],
+                now: Callable[[], float],
+            ) -> None:
+                self.settings = settings
+                self.source_fd = source_fd
+                self.partial_fd = partial_fd
+                self.previous_fd = previous_fd
+                # The backup folder itself, should it lie inside the source.
+                self.backup = backup
+                self.progress = progress
+                self.now = now
+                self.root = Entry(Recorded.of(os.fstat(source_fd)), children={})
+                # Source files with several names, by (st_dev, st_ino): the path and
+                # entry of this tree's copy, so the other names link to it.
+                self.copies: dict[tuple[int, int], tuple[tuple[bytes, ...], Entry]] = {}
+                self.unsettled: list[str] = []
+                self.left_out: list[str] = []
+                # Source paths stored apart from the other name of their file, and that name.
+                self.split_links: dict[tuple[bytes, ...], tuple[bytes, ...]] = {}
+
+            def copy_all(self) -> Entry:
+                for name in listing(self.source_fd):
+                    if name == SUMMARY_FILE:
+                        # A whole-folder restore that kept a snapshot's summary. Copied,
+                        # it would collide with this run's own summary.
+                        self.leave_out(
+                            (name,),
+                            "at the top of the config folder is a leftover from restoring a whole snapshot; it is "
+                            "not copied and can be deleted",
+                        )
+                    elif not self.settle(name):
+                        self.unsettled.append(os.fsdecode(name))
+                self.report_split_links()
+                # The root's own times change as top-level entries come and go.
+                self.root = dataclasses.replace(self.root, source=Recorded.of(os.fstat(self.source_fd)))
+                return self.root
+
+            def report_split_links(self) -> None:
+                if not self.split_links:
+                    return
+                path, other_path = next(iter(self.split_links.items()))
+                log(
+                    f"SPLIT: {len(self.split_links)} name(s) hardlinked to a file in another top-level folder are "
+                    "stored as separate files, each as it was when its folder was copied, because the file changed "
+                    f"after that folder was copied (for example {shown(path)} and {shown(other_path)}). The next "
+                    "quiet night joins them again"
+                )
+
+            def settle(self, name: bytes) -> bool:
+                """Copies one top-level entry, then walks it again until nothing changed."""
+                fds = (self.source_fd, self.partial_fd, self.previous_fd)
+                self.reconcile(self.root, name, *fds, (name,))
+                for walk in range(self.settings.settle_passes):
+                    time.sleep(SETTLE_WAITS[min(walk, len(SETTLE_WAITS) - 1)])
+                    if self.reconcile(self.root, name, *fds, (name,)) == 0:
+                        return True
+                return False
+
+            def leave_out(self, path: tuple[bytes, ...], why: str) -> None:
+                """Records a source path that is deliberately not copied, logging it once per run."""
+                shown_path = os.fsdecode(b"/".join(path))
+                if shown_path not in self.left_out:
+                    self.left_out.append(shown_path)
+                    log(f"LEFT OUT: {shown(path)} {why}")
+
+            def reconcile(
+                self,
+                folder: Entry,
+                name: bytes,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                """Brings one name in the copy in line with the source; returns how many entries were redone."""
+                self.progress()
+                try:
+                    return self.reconcile_entry(folder, name, source_fd, target_fd, previous_fd, path)
+                except OSError as error:
+                    raise failure(f"copying {shown(path)}", error) from error
+
+            def reconcile_entry(
+                self,
+                folder: Entry,
+                name: bytes,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                current = lstat_at(name, source_fd)
+                if current is not None and is_folder(current) and same_inode(current, self.backup):
+                    self.leave_out(
+                        path,
+                        "is this service's own backup folder (CONFIG_BACKUP_ROOT is inside the config folder), so it "
+                        "is not copied. Point CONFIG_BACKUP_ROOT at a folder on another disk",
+                    )
+                    return 0
+                recorded = folder.children.get(name)
+                redone = 0
+                if recorded is not None and (current is None or not same_kind(recorded.source, current)):
+                    # Gone, or replaced by an entry of another kind: the old copy goes first.
+                    self.discard(folder, name, target_fd, path)
+                    redone = int(is_copied(recorded.source))
+                    recorded = None
+                if current is None:
+                    return redone
+                if not is_copied(current):
+                    # Never copied, so a busy fifo or socket cannot keep a folder unsettled.
+                    folder.children[name] = Entry(Recorded.of(current))
+                    return redone
+                if is_folder(current):
+                    return redone + self.reconcile_folder(
+                        folder, name, current, recorded, source_fd, target_fd, previous_fd, path
+                    )
+                if recorded is not None and recorded.clean and unchanged(recorded.source, current):
+                    return redone
+                if stat.S_ISLNK(current.st_mode):
+                    self.copy_symlink(folder, name, current, source_fd, target_fd)
+                else:
+                    self.copy_file(folder, name, current, source_fd, target_fd, previous_fd, path)
+                return redone + 1
+
+            def reconcile_folder(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                recorded: Entry | None,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> int:
+                if len(path) > MAX_FOLDER_DEPTH:
+                    raise RunFailed(
+                        f"{shown(path[:1])} has folders nested more than {MAX_FOLDER_DEPTH} levels deep, deeper than "
+                        "this service follows, so no snapshot was taken. Find that chain (find the folder with "
+                        f"-mindepth {MAX_FOLDER_DEPTH} -type d) and remove it or move it out of the config folder"
+                    )
+                source_child = open_folder(name, source_fd, current)
+                if source_child is None:
+                    # Gone or replaced since it was listed; the next walk sees what it is now.
+                    return 1
+                try:
+                    redone = int(recorded is None or not unchanged(recorded.source, current))
+                    if recorded is None:
+                        os.mkdir(name, 0o700, dir_fd=target_fd)
+                        recorded = Entry(Recorded.of(current), children={})
+                    entry = dataclasses.replace(recorded, source=Recorded.of(current))
+                    folder.children[name] = entry
+                    target_child = os.open(name, FOLDER_FLAGS, dir_fd=target_fd)
+                    previous_child = None
+                    try:
+                        if previous_fd is not None:
+                            previous_child = open_folder(name, previous_fd)
+                        for child in sorted(set(listing(source_child)) | set(entry.children)):
+                            redone += self.reconcile(entry, child, source_child, target_child, previous_child, path + (child,))
+                    finally:
+                        os.close(target_child)
+                        if previous_child is not None:
+                            os.close(previous_child)
+                finally:
+                    os.close(source_child)
+                return redone
+
+            def discard(self, folder: Entry, name: bytes, target_fd: int, path: tuple[bytes, ...]) -> None:
+                recorded = folder.children.pop(name)
+                if is_folder(recorded.source):
+                    delete_tree(target_fd, name, self.root.source, self.progress, (PARTIAL,) + path)
+                elif is_copied(recorded.source):
+                    os.unlink(name, dir_fd=target_fd)
+
+            def record(self, folder: Entry, name: bytes, entry: Entry, path: tuple[bytes, ...]) -> None:
+                folder.children[name] = entry
+                if entry.source.st_nlink > 1:
+                    self.copies[(entry.source.st_dev, entry.source.st_ino)] = (path, entry)
+
+            def lookup(self, path: tuple[bytes, ...]) -> Entry | None:
+                entry = self.root
+                for name in path:
+                    entry = (entry.children or {}).get(name)
+                    if entry is None:
+                        return None
+                return entry
+
+            def copy_symlink(self, folder: Entry, name: bytes, current: os.stat_result, source_fd: int, target_fd: int) -> None:
+                try:
+                    link_target = os.readlink(name, dir_fd=source_fd)
+                except OSError as error:
+                    if error.errno in (errno.ENOENT, errno.EINVAL):
+                        return  # gone, or no longer a symlink: the next walk sees what it is now
+                    raise
+                after = lstat_at(name, source_fd)
+                temporary = temporary_name()
+                os.symlink(link_target, temporary, dir_fd=target_fd)
+                # Owner and times of the link itself. A symlink has no mode of its own
+                # on Linux, so none is set.
+                os.chown(temporary, current.st_uid, current.st_gid, dir_fd=target_fd, follow_symlinks=False)
+                times = (current.st_atime_ns, current.st_mtime_ns)
+                os.utime(temporary, ns=times, dir_fd=target_fd, follow_symlinks=False)
+                rename_into_place(temporary, name, target_fd)
+                clean = after is not None and unchanged(current, after)
+                folder.children[name] = Entry(Recorded.of(current), clean=clean, target=link_target)
+
+            def copy_file(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int | None,
+                path: tuple[bytes, ...],
+            ) -> None:
+                if self.link_other_name(folder, name, current, target_fd, path):
+                    return
+                previous = None if previous_fd is None else lstat_at(name, previous_fd)
+                if link_or_copy(current, previous) == "link" and self.link_previous(
+                    folder, name, current, source_fd, target_fd, previous_fd, path
+                ):
+                    return
+                self.copy_contents(folder, name, current, source_fd, target_fd, path)
+
+            def link_other_name(
+                self, folder: Entry, name: bytes, current: os.stat_result, target_fd: int, path: tuple[bytes, ...]
+            ) -> bool:
+                """Reproduces a source hardlink by linking to this tree's copy of the same file."""
+                if current.st_nlink < 2 or (current.st_dev, current.st_ino) not in self.copies:
+                    return False
+                other_path, other = self.copies[(current.st_dev, current.st_ino)]
+                if self.lookup(other_path) is not other:
+                    return False
+                if not other.clean or not unchanged(other.source, current):
+                    if other_path[0] != path[0]:
+                        # The other name's top-level folder has settled and is not walked
+                        # again, so its copy stays as it was: this name gets its own.
+                        self.split_links[path] = other_path
+                    return False
+                temporary = temporary_name()
+                parent_fd = open_path(self.partial_fd, other_path[:-1])
+                try:
+                    if not try_link(other_path[-1], parent_fd, temporary, target_fd):
+                        return False
+                finally:
+                    os.close(parent_fd)
+                rename_into_place(temporary, name, target_fd)
+                self.record(folder, name, other, path)
+                return True
+
+            def link_previous(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                previous_fd: int,
+                path: tuple[bytes, ...],
+            ) -> bool:
+                decided = self.now()
+                temporary = temporary_name()
+                if not try_link(name, previous_fd, temporary, target_fd):
+                    return False
+                after = lstat_at(name, source_fd)
+                rename_into_place(temporary, name, target_fd)
+                clean = after is not None and is_clean(current, after, decided, self.settings.racy_seconds)
+                entry = Entry(Recorded.of(current), size=current.st_size, clean=clean, linked=True)
+                self.record(folder, name, entry, path)
+                return True
+
+            def copy_contents(
+                self,
+                folder: Entry,
+                name: bytes,
+                current: os.stat_result,
+                source_fd: int,
+                target_fd: int,
+                path: tuple[bytes, ...],
+            ) -> None:
+                reader = open_source_file(name, source_fd, current)
+                if reader is None:
+                    return  # gone or replaced since it was listed: the next walk sees what it is now
+                temporary = temporary_name()
+                try:
+                    self.check_free_space(target_fd)
+                    read_started = self.now()
+                    before = os.fstat(reader)
+                    writer = os.open(temporary, CREATE_FLAGS, 0o600, dir_fd=target_fd)
+                    try:
+                        size = self.copy_bytes(reader, writer)
+                        after = os.fstat(reader)
+                        apply_metadata(writer, before)
+                    finally:
+                        os.close(writer)
+                finally:
+                    os.close(reader)
+                rename_into_place(temporary, name, target_fd)
+                clean = is_clean(before, after, read_started, self.settings.racy_seconds)
+                self.record(folder, name, Entry(Recorded.of(before), size=size, clean=clean), path)
+
+            def copy_bytes(self, reader: int, writer: int) -> int:
+                copied = 0
+                next_progress = PROGRESS_BYTES
+                while chunk := os.read(reader, CHUNK_BYTES):
+                    write_all(writer, chunk)
+                    copied += len(chunk)
+                    if copied >= next_progress:
+                        next_progress += PROGRESS_BYTES
+                        self.progress()
+                        self.check_free_space(writer)
+                return copied
+
+            def check_free_space(self, file_fd: int) -> None:
+                usage = os.fstatvfs(file_fd)
+                free_mb = usage.f_bavail * usage.f_frsize // MEGABYTE
+                if free_mb < self.settings.min_free_mb:
+                    raise RunFailed(
+                        f"the backup disk is down to {free_mb} MB free, under MIN_FREE_MB "
+                        f"({self.settings.min_free_mb} MB), so the copy stopped. The unfinished snapshot is "
+                        "removed and earlier ones are untouched. Free up space on that disk or point "
+                        "CONFIG_BACKUP_ROOT at a bigger one"
+                    )
+
+
+        def try_link(name: bytes, source_folder_fd: int, temporary: bytes, target_fd: int) -> bool:
+            """Hardlinks an existing copy under a temporary name; False when the inode has too many links."""
+            try:
+                os.link(name, temporary, src_dir_fd=source_folder_fd, dst_dir_fd=target_fd, follow_symlinks=False)
+            except OSError as error:
+                if error.errno == errno.EMLINK:
+                    return False
+                raise
+            return True
+
+
+        def finish_folders(folder: Entry, folder_fd: int, path: tuple[bytes, ...], progress: Callable[[], None]) -> None:
+            """Gives every copied folder its source owner, mode and times, deepest first,
+            because adding entries to a folder changes its times."""
+            try:
+                for name, entry in folder.children.items():
+                    if is_folder(entry.source):
+                        progress()
+                        child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                        try:
+                            finish_folders(entry, child_fd, path + (name,), progress)
+                        finally:
+                            os.close(child_fd)
+                apply_metadata(folder_fd, folder.source)
+            except OSError as error:
+                raise failure(f"setting owner, mode and times on {shown(path)}", error) from error
+
+
+        def entry_differences(
+            entry: Entry, actual: os.stat_result, actual_target: bytes | None, path: tuple[bytes, ...]
+        ) -> list[str]:
+            recorded = entry.source
+            if not same_kind(recorded, actual):
+                return [f"{shown(path)} is a different kind of entry"]
+            checks = [
+                ("owner", recorded.st_uid, actual.st_uid),
+                ("group", recorded.st_gid, actual.st_gid),
+                ("modification time", recorded.st_mtime_ns, actual.st_mtime_ns),
+            ]
+            if not stat.S_ISLNK(recorded.st_mode):
+                checks.append(("mode", oct(stat.S_IMODE(recorded.st_mode)), oct(stat.S_IMODE(actual.st_mode))))
+            if stat.S_ISREG(recorded.st_mode):
+                checks.append(("size", entry.size, actual.st_size))
+            if stat.S_ISLNK(recorded.st_mode):
+                checks.append(("symlink target", entry.target, actual_target))
+            return [f"{shown(path)} has {what} {found}, not {wanted}" for what, wanted, found in checks if wanted != found]
+
+
+        def differences_below(
+            folder: Entry, folder_fd: int, path: tuple[bytes, ...], progress: Callable[[], None]
+        ) -> list[str]:
+            try:
+                expected = {name for name, entry in folder.children.items() if is_copied(entry.source)}
+                found = set(listing(folder_fd))
+                differences = [f"{shown(path + (name,))} is not in the source" for name in sorted(found - expected)]
+                differences += [f"{shown(path + (name,))} is missing" for name in sorted(expected - found)]
+                for name in sorted(expected & found):
+                    progress()
+                    entry = folder.children[name]
+                    actual = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+                    actual_target = os.readlink(name, dir_fd=folder_fd) if stat.S_ISLNK(actual.st_mode) else None
+                    found_here = entry_differences(entry, actual, actual_target, path + (name,))
+                    differences += found_here
+                    if is_folder(actual) and not found_here:
+                        child_fd = os.open(name, FOLDER_FLAGS, dir_fd=folder_fd)
+                        try:
+                            differences += differences_below(entry, child_fd, path + (name,), progress)
+                        finally:
+                            os.close(child_fd)
+            except OSError as error:
+                raise failure(f"verifying {shown(path)}", error) from error
+            return differences
+
+
+        def verify_snapshot(root: Entry, partial_fd: int, progress: Callable[[], None]) -> None:
+            """Fails the run unless every entry matches what was recorded when it was copied.
+
+            Catches a filesystem that quietly drops owners, modes, times or set-id bits.
+            """
+            differences = entry_differences(root, os.fstat(partial_fd), None, ())
+            differences += differences_below(root, partial_fd, (), progress)
+            if differences:
+                more = f" (and {len(differences) - 3} more)" if len(differences) > 3 else ""
+                raise RunFailed(
+                    f"the copy does not match the source as it was read: {'; '.join(differences[:3])}{more}. "
+                    "It was not published. If this repeats, the backup disk's filesystem may not keep owners, "
+                    "modes, times or set-id bits; use a Linux filesystem such as ext4 or btrfs"
+                )
+
+
+        def tally(entry: Entry, counts: dict[str, int]) -> None:
+            """Adds an entry and everything below it to counts."""
+            if not is_copied(entry.source):
+                counts["skipped_special"] += 1
+                return
+            counts["entries"] += 1
+            if stat.S_ISREG(entry.source.st_mode):
+                counts["bytes"] += entry.size
+                counts["linked_files" if entry.linked else "copied_files"] += 1
+            for child in (entry.children or {}).values():
+                tally(child, counts)
+
+
+        def summarize(root: Entry, builder: "Builder", started: float, seconds: float) -> RunSummary:
+            totals = dict.fromkeys(("entries", "bytes", "copied_files", "linked_files", "skipped_special"), 0)
+            folders = {}
+            for name, entry in root.children.items():
+                counts = dict.fromkeys(totals, 0)
+                tally(entry, counts)
+                if is_copied(entry.source):
+                    folders[os.fsdecode(name)] = {"entries": counts["entries"], "bytes": counts["bytes"]}
+                for key, count in counts.items():
+                    totals[key] += count
+            return RunSummary(
+                **totals,
+                folders=folders,
+                unsettled=builder.unsettled,
+                left_out=builder.left_out,
+                split_hardlinks=len(builder.split_links),
+                started=started,
+                seconds=seconds,
+            )
+
+
+        def open_previous(backup_fd: int, previous: str | None) -> int | None:
+            if previous is None:
+                return None
+            path = (SNAPSHOTS, previous.encode())
+            try:
+                snapshots_fd = os.open(SNAPSHOTS, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    return os.open(path[1], FOLDER_FLAGS, dir_fd=snapshots_fd)
+                finally:
+                    os.close(snapshots_fd)
+            except OSError as error:
+                raise failure(f"opening the previous snapshot {shown(path)}", error) from error
+
+
+        def copy_into_partial(
+            settings: Settings,
+            source_fd: int,
+            backup_fd: int,
+            previous: str | None,
+            progress: Callable[[], None],
+            now: Callable[[], float],
+        ) -> tuple[Entry, "Builder"]:
+            # The steps below wrap errors with the path they concern; this catches the
+            # rest, so a failure always arrives as RunFailed.
+            try:
+                os.mkdir(PARTIAL, 0o700, dir_fd=backup_fd)
+                partial_fd = os.open(PARTIAL, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    previous_fd = open_previous(backup_fd, previous)
+                    try:
+                        builder = Builder(settings, source_fd, partial_fd, previous_fd, os.fstat(backup_fd), progress, now)
+                        root = builder.copy_all()
+                        if not any(is_copied(entry.source) for entry in root.children.values()):
+                            # A missing disk or a wiped folder must not produce an empty
+                            # snapshot that then rotates the good ones away.
+                            raise RunFailed(
+                                "the config folder is empty, so nothing was copied and the existing snapshots are "
+                                "kept. Check that CONFIG_ROOT points at the right folder and that its disk is mounted"
+                            )
+                        finish_folders(root, partial_fd, (), progress)
+                        verify_snapshot(root, partial_fd, progress)
+                    finally:
+                        if previous_fd is not None:
+                            os.close(previous_fd)
+                finally:
+                    os.close(partial_fd)
+            except OSError as error:
+                raise failure("building .partial", error) from error
+            return root, builder
+
+
+        def discard_partial(backup_fd: int, live: StatLike, failed: RunFailed) -> None:
+            try:
+                # After a failure there is no deadline left to keep moving.
+                delete_tree(backup_fd, PARTIAL, live, lambda: None, (PARTIAL,))
+            except FileNotFoundError:
+                pass  # the run failed before it was created
+            except OSError as error:
+                raise RunFailed(
+                    f"{failed}. The unfinished snapshot could not be removed either ({error.strerror}); "
+                    "that is tried again at the next start"
+                ) from error
+
+
+        def build_snapshot(
+            settings: Settings,
+            source_fd: int,
+            backup_fd: int,
+            previous: str | None,
+            progress: Callable[[], None],
+            now: Callable[[], float],
+        ) -> RunSummary:
+            """Copies the source into .partial, settles, finishes and verifies it.
+
+            Unchanged files are hardlinked to the previous snapshot. On success .partial
+            holds the finished tree; on RunFailed it has been removed.
+            """
+            started = now()
+            try:
+                root, builder = copy_into_partial(settings, source_fd, backup_fd, previous, progress, now)
+            except RunFailed as failed:
+                discard_partial(backup_fd, os.fstat(source_fd), failed)
+                raise
+            return summarize(root, builder, started, now() - started)
+
+
+        def list_snapshots(backup_fd: int) -> list[str]:
+            """Published snapshots, oldest first: the folders under snapshots/ whose name parses.
+
+            These names are the only record of what exists; nothing else is consulted.
+            """
+            snapshots_fd = open_folder(SNAPSHOTS, backup_fd)
+            if snapshots_fd is None:
+                return []
+            try:
+                names = [name for name in os.listdir(snapshots_fd) if snapshot_time(name) is not None]
+                return sorted(name for name in names if is_folder_at(os.fsencode(name), snapshots_fd))
+            finally:
+                os.close(snapshots_fd)
+
+
+        def is_folder_at(name: bytes, parent_fd: int) -> bool:
+            info = lstat_at(name, parent_fd)
+            return info is not None and is_folder(info)
+
+
+        def write_summary(partial_fd: int, summary: RunSummary) -> None:
+            times = os.fstat(partial_fd)
+            # O_EXCL: a source entry with this name fails the run instead of being overwritten.
+            summary_fd = os.open(SUMMARY_FILE, CREATE_FLAGS, 0o600, dir_fd=partial_fd)
+            try:
+                write_all(summary_fd, summary.to_json().encode())
+            finally:
+                os.close(summary_fd)
+            # Adding the file changed the root's times; put the source folder's back.
+            os.utime(partial_fd, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+        def publish(backup_fd: int, name: str, summary: RunSummary, progress: Callable[[], None]) -> None:
+            """Renames .partial to snapshots/<name>: the one step that makes a snapshot exist.
+
+            The summary goes inside the tree first, so it never exists without its
+            snapshot. os.sync() puts every copied file on disk before the rename, so a
+            power cut cannot leave a published snapshot with data still in memory.
+            A folder that already has the name is never replaced: rename refuses one
+            that is not empty.
+            """
+            try:
+                partial_fd = os.open(PARTIAL, FOLDER_FLAGS, dir_fd=backup_fd)
+                try:
+                    write_summary(partial_fd, summary)
+                finally:
+                    os.close(partial_fd)
+                # The sync can take long on a busy disk; the deadline must cover it.
+                progress()
+                os.sync()
+                snapshots_fd = ensure_folder(backup_fd, SNAPSHOTS)
+                try:
+                    os.rename(PARTIAL, name.encode(), src_dir_fd=backup_fd, dst_dir_fd=snapshots_fd)
+                    os.fsync(snapshots_fd)
+                finally:
+                    os.close(snapshots_fd)
+            except OSError as error:
+                raise failure(f"publishing snapshots/{name}", error) from error
+
+
+        def remove_tree(backup_fd: int, relative: bytes, live: StatLike, progress: Callable[[], None]) -> None:
+            """Deletes a tree under the backup folder by first moving it into .trash.
+
+            A kill half-way through a delete then never leaves a half-deleted tree under
+            a name that counts; .trash is emptied at the next start.
+            """
+            *parents, name = relative.split(b"/")
+            parent_fd = open_path(backup_fd, tuple(parents))
+            try:
+                # Looked for before the move: a live config folder inside must not even
+                # change its path, or the apps would find an empty folder at their next start.
+                reached = find_folder(parent_fd, name, live, progress, tuple(parents) + (name,))
+                if reached is not None:
+                    raise live_folder_reached(reached)
+                trash_fd = ensure_folder(backup_fd, TRASH)
+                try:
+                    # A unique name, in case an earlier delete of the same tree stopped half-way.
+                    trashed = name + b"." + os.urandom(4).hex().encode()
+                    os.rename(name, trashed, src_dir_fd=parent_fd, dst_dir_fd=trash_fd)
+                    delete_tree(trash_fd, trashed, live, progress, (TRASH, trashed))
+                finally:
+                    os.close(trash_fd)
+            finally:
+                os.close(parent_fd)
+
+
+        def discard_leftovers(backup_fd: int, live: StatLike, progress: Callable[[], None]) -> None:
+            """Removes what an interrupted run left behind: .partial and anything in .trash."""
+            if lstat_at(PARTIAL, backup_fd) is not None:
+                remove_tree(backup_fd, PARTIAL, live, progress)
+            trash_fd = open_folder(TRASH, backup_fd)
+            if trash_fd is None:
+                return
+            try:
+                for name in listing(trash_fd):
+                    delete_tree(trash_fd, name, live, progress, (TRASH, name))
+            finally:
+                os.close(trash_fd)
+
+
+        def shrank(before: int, after: int, percent: int) -> bool:
+            """True when after is down by more than percent of before."""
+            return after * 100 < before * (100 - percent)
+
+
+        def folder_shrank(before: dict[str, int], after: dict[str, int], settings: Settings) -> bool:
+            """Each measure is checked only above its own floor, so a small folder holding a big
+            database is still watched by its size, and one of many empty files by its count."""
+            percent = settings.shrink_percent
+            by_entries = before["entries"] >= settings.shrink_min_entries and shrank(
+                before["entries"], after["entries"], percent
+            )
+            by_bytes = before["bytes"] >= settings.shrink_min_bytes and shrank(before["bytes"], after["bytes"], percent)
+            return by_entries or by_bytes
+
+
+        def shrink_findings(previous: RunSummary, new: RunSummary, settings: Settings) -> ShrinkFindings:
+            percent = settings.shrink_percent
+            whole_tree = shrank(previous.entries, new.entries, percent) or shrank(previous.bytes, new.bytes, percent)
+            # A folder that is gone altogether counts as shrunk to nothing.
+            gone = {"entries": 0, "bytes": 0}
+            folders = sorted(
+                name
+                for name, before in previous.folders.items()
+                if folder_shrank(before, new.folders.get(name, gone), settings)
+            )
+            return ShrinkFindings(folders=folders, whole_tree=whole_tree)
+
+
+        def iso_week(name: str) -> tuple[int, int]:
+            year, week, _ = datetime.date(*time.strptime(name, NAME_FORMAT)[:3]).isocalendar()
+            return year, week
+
+
+        def select_prunable(names: list[str], held: set[str], keep_daily: int, keep_weekly: int) -> list[str]:
+            """The snapshots retention lets go of.
+
+            Kept: the newest keep_daily, the newest of each of the last keep_weekly ISO
+            weeks that have one, and every held snapshot.
+            """
+            ordered = sorted(names)
+            newest_of_week = {}
+            for name in ordered:
+                newest_of_week[iso_week(name)] = name
+            weekly = sorted(newest_of_week.values())[-keep_weekly:]
+            kept = set(ordered[-keep_daily:]) | set(weekly) | held
+            return [name for name in ordered if name not in kept]
+
+
+        def load_state(backup_fd: int) -> State:
+            """The saved state, or an empty one when it is missing or unreadable.
+
+            It is advisory, so a damaged file is reported and replaced, never allowed to
+            stop the backups.
+            """
+            try:
+                state_fd = os.open(STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=backup_fd)
+            except FileNotFoundError:
+                log("STATE: no state.json yet; starting with no holds and no unsettled streaks")
+                return State()
+            except OSError as error:
+                return unreadable_state(error)
+            try:
+                with os.fdopen(state_fd, "rb") as state_file:
+                    return State.from_json(state_file.read().decode())
+            except (OSError, ValueError, TypeError) as error:
+                return unreadable_state(error)
+
+
+        def unreadable_state(error: Exception) -> State:
+            log(
+                f"STATE: state.json could not be read ({error}); starting with an empty one. Any hold it "
+                "recorded is lost, so the snapshot it protected is pruned like any other"
+            )
+            return State()
+
+
+        def save_state(backup_fd: int, state: State) -> None:
+            """Writes state.json through a temporary file and a rename, so a kill leaves the old one whole."""
+            temporary = STATE_FILE + b".tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
+            state_fd = os.open(temporary, flags, 0o600, dir_fd=backup_fd)
+            try:
+                write_all(state_fd, state.to_json().encode())
+                os.fsync(state_fd)
+            finally:
+                os.close(state_fd)
+            os.replace(temporary, STATE_FILE, src_dir_fd=backup_fd, dst_dir_fd=backup_fd)
+
+
+        class Deadline:
+            """The moment until which the healthcheck passes, kept in HEALTH_FILE."""
+
+            def __init__(self) -> None:
+                self.written: int | None = None
+
+            def push(self, until: float) -> None:
+                value = int(until)
+                if value == self.written:
+                    return
+                # Written aside and renamed, so the healthcheck never reads half a number.
+                partial = HEALTH_FILE + ".tmp"
+                with open(partial, "w") as deadline_file:
+                    deadline_file.write(str(value))
+                os.replace(partial, HEALTH_FILE)
+                self.written = value
+
+
+        def duration(seconds: int) -> str:
+            hours = seconds / 3600
+            return f"{hours:g} hour{'' if hours == 1 else 's'}"
+
+
+        def local_clock(moment: float) -> str:
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(moment))
+
+
+        def freshness_problem(now: float, names: list[str], settings: Settings, started: float) -> str | None:
+            limit = duration(settings.max_age_seconds)
+            if not names:
+                if now - started > settings.max_age_seconds:
+                    return f"no snapshot has been taken in the {limit} since this container started; the lines above say why"
+                return None
+            newest = snapshot_time(names[-1])
+            if newest > now:
+                return (
+                    f"the clock reads earlier than the newest snapshot, {names[-1]}, so no snapshot is taken "
+                    "until it catches up. Check the host's clock and its time sync. If instead that snapshot was "
+                    f"named while the clock ran ahead, move {names[-1]} out of snapshots/ (needs root) and runs resume"
+                )
+            if now - newest > settings.max_age_seconds:
+                return (
+                    f"the newest snapshot, {names[-1]}, is more than {limit} old; the lines above say why no run "
+                    "has succeeded since"
+                )
+            return None
+
+
+        def health_problems(
+            now: float,
+            names: list[str],
+            state: State,
+            settings: Settings,
+            same_filesystem: bool,
+            started: float,
+            refusal: str | None = None,
+        ) -> list[str]:
+            """Why the config folder is not protected right now; empty when it is.
+
+            Each item is a log line with the cause and what to do. It reads the same on
+            every poll while the cause lasts, so it can be logged once and then daily.
+            While the list is not empty the deadline stops moving.
+            """
+            if not settings.enabled:
+                return []
+            freshness = freshness_problem(now, names, settings, started)
+            problems = [refusal] if refusal else []
+            if freshness:
+                problems.append(freshness)
+            # A run refused for the same reason would only repeat it.
+            if state.last_failure and state.last_failure != refusal:
+                problems.append(f"the last run failed and none has succeeded since: {state.last_failure}")
+            if same_filesystem:
+                problems.append(
+                    "the backup folder is on the same filesystem as the config folder, so losing that disk loses "
+                    "both. Point CONFIG_BACKUP_ROOT at a folder on another disk and redeploy"
+                )
+            problems += [
+                f"{shown((os.fsencode(folder),))} kept changing throughout the copy in {settings.unsettled_alert_runs} "
+                "or more runs in a row, so its snapshots may not be consistent. Find out what writes there at "
+                f"{settings.hour:02}:{settings.minute:02}, or stop that app then; this clears after the first run in "
+                "which it settles"
+                for folder, streak in sorted(state.unsettled_streaks.items())
+                if streak >= settings.unsettled_alert_runs
+            ]
+            if now < state.whole_tree_shrink_until:
+                problems.append(
+                    f"the config folder lost more than {settings.shrink_percent}% of its entries or bytes since "
+                    f"snapshot {state.last_full_snapshot}, which is kept as the last full copy. If that was not "
+                    "intended, restore from it (see the README). This clears by itself at "
+                    f"{local_clock(state.whole_tree_shrink_until)}"
+                )
+            return problems
+
+
+        class Announcer:
+            """Logs each problem when it appears and once a day while it lasts, and logs when all have cleared."""
+
+            def __init__(self) -> None:
+                self.logged_at: dict[str, float] = {}
+
+            def report(self, problems: list[str], now: float) -> None:
+                if not problems and self.logged_at:
+                    log("HEALTHY: every problem reported above has cleared")
+                self.logged_at = {problem: at for problem, at in self.logged_at.items() if problem in problems}
+                for problem in problems:
+                    if now - self.logged_at.get(problem, float("-inf")) >= DAY_SECONDS:
+                        log(f"UNHEALTHY: {problem}")
+                        self.logged_at[problem] = now
+
+
+        def run_progress(settings: Settings, deadline: Deadline, healthy: bool) -> Callable[[], None]:
+            """The progress callback for one run: enforces MAX_RUN_SECONDS and keeps the deadline moving.
+
+            The deadline moves only while the run makes progress, so a stalled run turns
+            the container unhealthy, and never past the run's time limit. It does not
+            move at all if something was already wrong when the run began. The limit
+            uses the monotonic clock, so a time sync that steps the wall clock neither
+            stops a run early nor lets one run on.
+            """
+            limit = time.monotonic() + settings.max_run_seconds
+
+            def progress() -> None:
+                left = limit - time.monotonic()
+                if left < 0:
+                    raise RunFailed(
+                        f"the run took longer than MAX_RUN_SECONDS ({duration(settings.max_run_seconds)}) and was "
+                        "stopped. A disk may be failing or very slow; check both. Raise MAX_RUN_SECONDS only if the "
+                        "config folder really needs that long"
+                    )
+                if healthy:
+                    deadline.push(time.time() + min(3 * settings.poll_seconds, left))
+
+            return progress
+
+
+        def first_names(names: list[bytes]) -> str:
+            shortened = [
+                shown((name[:SHOWN_NAME_BYTES],)) + ("..." if len(name) > SHOWN_NAME_BYTES else "")
+                for name in names[:SHOWN_ENTRIES]
+            ]
+            more = f" and {len(names) - SHOWN_ENTRIES} more" if len(names) > SHOWN_ENTRIES else ""
+            return ", ".join(shortened) + more
+
+
+        def live_folder_place(backup_fd: int, live: StatLike) -> str | None:
+            """Which of this service's own folders the config folder is, if it is one."""
+            if same_inode(os.fstat(backup_fd), live):
+                return "the backup folder itself"
+            for name in (SNAPSHOTS, PARTIAL, TRASH):
+                info = lstat_at(name, backup_fd)
+                if info is not None and same_inode(info, live):
+                    return name.decode()
+            snapshots_fd = open_folder(SNAPSHOTS, backup_fd)
+            if snapshots_fd is None:
+                return None
+            try:
+                for name in listing(snapshots_fd):
+                    info = lstat_at(name, snapshots_fd)
+                    if info is not None and same_inode(info, live):
+                        return f"snapshot {shown((name,))}"
+            finally:
+                os.close(snapshots_fd)
+            return None
+
+
+        def check_dedicated(backup_fd: int, source_fd: int) -> None:
+            """Refuses a backup folder that is not this service's alone.
+
+            Runs before anything is written there, state.json included. The folder may
+            hold only what this service makes, and the config folder must not be one of
+            those: a CONFIG_ROOT pointed at a snapshot as a quick restore would otherwise
+            have snapshots renamed into it and leftovers deleted from it.
+            """
+            try:
+                place = live_folder_place(backup_fd, os.fstat(source_fd))
+                foreign = sorted(set(listing(backup_fd)) - OWN_ENTRIES)
+            except OSError as error:
+                raise failure("reading the backup folder", error) from error
+            if place == "the backup folder itself":
+                raise ForeignFolder(
+                    "CONFIG_BACKUP_ROOT is the config folder itself, so nothing was written to it. Point "
+                    "CONFIG_BACKUP_ROOT at a new, empty folder on another disk and redeploy"
+                )
+            if place is not None:
+                raise ForeignFolder(
+                    f"the config folder (CONFIG_ROOT) is {place} in the backup folder, so nothing was written. A "
+                    "snapshot must be copied out with cp -a, never used as the live config folder: copy it to a "
+                    "fresh folder outside the backup folder, point CONFIG_ROOT there and redeploy"
+                )
+            if foreign:
+                raise ForeignFolder(
+                    f"the backup folder holds entries this service did not make ({first_names(foreign)}), so "
+                    "nothing was written to it. CONFIG_BACKUP_ROOT must be a new, empty folder used only for "
+                    "config snapshots: point it at one and redeploy, or, if this folder is already this service's "
+                    "own, remove the listed entries (needs root)"
+                )
+
+
+        def prepare_backup(backup_fd: int, live: StatLike, progress: Callable[[], None]) -> list[str]:
+            """Makes the backup folder private, removes leftovers, and returns the published snapshots."""
+            try:
+                # Snapshots keep other users' files and set-id bits: only root may look
+                # inside. The service runs as 0:0, so the folder becomes root's.
+                os.chown(backup_fd, os.geteuid(), os.getegid())
+                os.chmod(backup_fd, 0o700)
+                discard_leftovers(backup_fd, live, progress)
+                return list_snapshots(backup_fd)
+            except OSError as error:
+                raise failure("preparing the backup folder", error) from error
+
+
+        def read_summary(backup_fd: int, name: str) -> RunSummary | None:
+            try:
+                folder_fd = open_path(backup_fd, (SNAPSHOTS, name.encode()))
+                try:
+                    summary_fd = os.open(SUMMARY_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder_fd)
+                finally:
+                    os.close(folder_fd)
+                with os.fdopen(summary_fd, "rb") as summary_file:
+                    return RunSummary.from_json(summary_file.read().decode())
+            except (OSError, ValueError, TypeError) as error:
+                log(f"SUMMARY: the summary of snapshot {name} could not be read ({error})")
+                return None
+
+
+        class StateKeeper:
+            """The state as last saved to state.json.
+
+            A run saves through it at each step, so a failure is recorded on top of what
+            was actually saved (a hold placed before publishing included), never on top
+            of an older copy that would overwrite it. Until the backup folder has passed
+            check_dedicated, saving only keeps the state in memory: nothing at all is
+            written to a folder that may not be this service's.
+            """
+
+            def __init__(self, backup_fd: int, state: State) -> None:
+                self.backup_fd = backup_fd
+                self.current = state
+                self.folder_approved = False
+
+            def approve_folder(self) -> None:
+                """Called once check_dedicated has passed for this backup folder."""
+                self.folder_approved = True
+
+            def save(self, state: State, when: str) -> None:
+                if self.folder_approved:
+                    try:
+                        save_state(self.backup_fd, state)
+                    except OSError as error:
+                        raise failure(f"saving state.json {when}", error) from error
+                self.current = state
+
+
+        def hold(state: State, name: str, until: float, reason: str) -> State:
+            log(f"HELD: snapshot {name} is kept until {local_clock(until)} because {reason}")
+            return dataclasses.replace(state, holds={**state.holds, name: max(until, state.holds.get(name, 0.0))})
+
+
+        def judge_shrink(
+            settings: Settings, state: State, previous: str, before: RunSummary | None, new: RunSummary, now: float
+        ) -> tuple[State, RunSummary]:
+            """Holds the previous snapshot when the new copy shows the config folder shrank.
+
+            The findings also go into the new snapshot's summary.
+            """
+            until = now + settings.hold_seconds
+            if before is None:
+                # Without the previous summary a shrink cannot be ruled out; keeping
+                # one extra snapshot for a while is the safe side.
+                reason = "its summary is unreadable, so a shrink since it was taken cannot be ruled out"
+                return hold(state, previous, until, reason), new
+            findings = shrink_findings(before, new, settings)
+            new = dataclasses.replace(new, shrunk_folders=findings.folders, whole_tree_shrunk=findings.whole_tree)
+            share = f"more than {settings.shrink_percent}% of its entries or bytes"
+            if findings.whole_tree:
+                state = dataclasses.replace(
+                    state, whole_tree_shrink_until=now + settings.shrink_alert_seconds, last_full_snapshot=previous
+                )
+                return hold(state, previous, until, f"the whole config folder lost {share} since it was taken"), new
+            if findings.folders:
+                folders = ", ".join(shown((os.fsencode(folder),)) for folder in findings.folders)
+                return hold(state, previous, until, f"each of these folders lost {share} since: {folders}"), new
+            return state, new
+
+
+        def state_before_publish(
+            settings: Settings, state: State, backup_fd: int, previous: str | None, new: RunSummary
+        ) -> tuple[State, RunSummary]:
+            """This run's holds and shrink alert, worked out before publishing so they can be saved first."""
+            now = time.time()
+            state = dataclasses.replace(state, holds={name: until for name, until in state.holds.items() if until > now})
+            if previous is None:
+                return state, new
+            return judge_shrink(settings, state, previous, read_summary(backup_fd, previous), new, now)
+
+
+        def state_after_publish(state: State, unsettled: list[str]) -> State:
+            """A published run clears the failure and the run marker, and updates the unsettled streaks."""
+            streaks = {folder: state.unsettled_streaks.get(folder, 0) + 1 for folder in unsettled}
+            return dataclasses.replace(state, unsettled_streaks=streaks, last_failure="", last_failure_at=0.0, run_started=0.0)
+
+
+        def prune(backup_fd: int, state: State, settings: Settings, live: StatLike, progress: Callable[[], None]) -> None:
+            held = set(state.holds)
+            for name in select_prunable(list_snapshots(backup_fd), held, settings.keep_daily, settings.keep_weekly):
+                remove_tree(backup_fd, SNAPSHOTS + b"/" + name.encode(), live, progress)
+                log(f"PRUNED: snapshot {name}")
+
+
+        def describe(name: str, summary: RunSummary) -> str:
+            return (
+                f"PUBLISHED: snapshots/{name}: {summary.entries} entries, {summary.bytes // MEGABYTE} MB, "
+                f"{summary.copied_files} files copied, {summary.linked_files} linked to the previous snapshot, "
+                f"{summary.skipped_special} special files skipped, {summary.seconds:.0f} s"
+            )
+
+
+        def take_snapshot(
+            settings: Settings, keeper: StateKeeper, source_fd: int, backup_fd: int, progress: Callable[[], None]
+        ) -> None:
+            check_dedicated(backup_fd, source_fd)
+            keeper.approve_folder()
+            try:
+                live = os.fstat(source_fd)
+            except OSError as error:
+                raise failure("reading the config folder", error) from error
+            names = prepare_backup(backup_fd, live, progress)
+            # Left behind if this process dies mid-run, so the next start can count
+            # the run as failed instead of copying, dying and retrying for ever.
+            keeper.save(dataclasses.replace(keeper.current, run_started=time.time()), "before the run")
+            name = next_name(time.time(), names)
+            previous = names[-1] if names else None
+            log(f"STARTED: snapshot {name}" + (f", linking unchanged files to {previous}" if previous else ""))
+            summary = build_snapshot(settings, source_fd, backup_fd, previous, progress, time.time)
+            state, summary = state_before_publish(settings, keeper.current, backup_fd, previous, summary)
+            # Saved before the rename, so a kill just after it cannot lose a hold on the
+            # last full copy. Should the new snapshot never appear, the hold only keeps
+            # an existing snapshot a while longer and runs out by itself.
+            keeper.save(state, f"before publishing {name}")
+            publish(backup_fd, name, summary, progress)
+            log(describe(name, summary))
+            if summary.unsettled:
+                folders = ", ".join(shown((os.fsencode(folder),)) for folder in summary.unsettled)
+                log(f"UNSETTLED: these kept changing throughout the copy and may not be consistent: {folders}")
+            # Saved before pruning: from here on, a kill is not a failed run.
+            keeper.save(state_after_publish(keeper.current, summary.unsettled), f"after publishing {name}")
+            try:
+                prune(backup_fd, keeper.current, settings, live, progress)
+            except OSError as error:
+                raise failure(f"after publishing {name}, pruning old snapshots", error) from error
+
+
+        def next_attempt_at(settings: Settings, backup_fd: int, failed_at: float) -> float:
+            """When the loop tries again after a failure: RETRY_SECONDS later, unless a
+            snapshot was published since the last scheduled time, in which case nothing
+            is due before the next one."""
+            retry = failed_at + settings.retry_seconds
+            try:
+                names = list_snapshots(backup_fd)
+            except OSError:
+                # Only for the log line; the next poll reports the unreadable folder.
+                return retry
+            if not names:
+                return retry
+            return max(retry, next_scheduled(snapshot_time(names[-1]), settings.hour, settings.minute))
+
+
+        def record_failure(settings: Settings, keeper: StateKeeper, reason: str, label: str = "FAILED") -> State:
+            failed_at = time.time()
+            next_attempt = next_attempt_at(settings, keeper.backup_fd, failed_at)
+            log(f"{label}: {reason}. Next attempt at {local_clock(next_attempt)}")
+            state = dataclasses.replace(keeper.current, last_failure=reason, last_failure_at=failed_at, run_started=0.0)
+            try:
+                keeper.save(state, "to record the failure")
+            except RunFailed as error:
+                log(f"STATE: {error}. The failure is remembered only until this container restarts")
+            return state
+
+
+        def published_by(state: State, backup_fd: int) -> str | None:
+            """The snapshot the marked run published, if it got that far: the newest one,
+            named at or after the run started (names have whole seconds)."""
+            names = list_snapshots(backup_fd)
+            if names and snapshot_time(names[-1]) >= int(state.run_started):
+                return names[-1]
+            return None
+
+
+        def complete_published_run(keeper: StateKeeper, backup_fd: int, name: str) -> None:
+            """Does what a run that published was stopped before doing: clear the marker and
+            the failure, and count its unsettled folders. Pruning waits for the next run."""
+            summary = read_summary(backup_fd, name)
+            unsettled = summary.unsettled if summary else []
+            keeper.save(state_after_publish(keeper.current, unsettled), f"after the run that published {name}")
+
+
+        def end_stopped_run(keeper: StateKeeper, backup_fd: int) -> None:
+            """A clean stop (SIGTERM, as in a redeploy) part-way through a run is not a failure.
+
+            The marker is cleared through the keeper, so a hold saved before publishing
+            stays; if the run had already published, its bookkeeping is done instead.
+            """
+            if not keeper.current.run_started:
+                return
+            try:
+                name = published_by(keeper.current, backup_fd)
+                if name is None:
+                    keeper.save(dataclasses.replace(keeper.current, run_started=0.0), "after the stop")
+                else:
+                    complete_published_run(keeper, backup_fd, name)
+            except (OSError, RunFailed) as error:
+                log(f"STATE: {error}. The stopped run counts as interrupted at the next start")
+
+
+        def settle_unfinished_run(settings: Settings, state: State, backup_fd: int, source_fd: int) -> tuple[State, bool]:
+            """Accounts at start for a run that state.json says started but never finished.
+
+            Returns the state and whether the run counts as failed. One that published
+            did its job and only its bookkeeping is done now. Otherwise the process was
+            killed during it (an out-of-memory kill leaves no other trace) and it counts
+            as failed, so a restart does not copy, die and retry for ever while healthy.
+            """
+            keeper = StateKeeper(backup_fd, state)
+            try:
+                check_dedicated(backup_fd, source_fd)
+            except RunFailed as error:
+                # Nothing is written to a folder that is not ours; the first run says so.
+                log(f"STATE: the unfinished run is left alone for now: {error}")
+                return state, False
+            keeper.approve_folder()
+            try:
+                name = published_by(state, backup_fd)
+                if name is not None:
+                    log(
+                        f"COMPLETED: the run that started at {local_clock(state.run_started)} published snapshots/"
+                        f"{name} before it was stopped; only its bookkeeping is done now"
+                    )
+                    complete_published_run(keeper, backup_fd, name)
+                    return keeper.current, False
+            except (OSError, RunFailed) as error:
+                log(f"STATE: the unfinished run could not be looked at ({error}); it counts as interrupted")
+            reason = (
+                f"the run that started at {local_clock(state.run_started)} never finished: the container was "
+                "killed during it or ran out of memory. If this repeats, raise mem_limit for config-backup in "
+                "docker-compose.yaml"
+            )
+            # Not a FAILED line: that word reports how a run ended, and none ran here.
+            return record_failure(settings, keeper, reason, "INTERRUPTED"), True
+
+
+        def run_once(
+            settings: Settings, state: State, source_fd: int, backup_fd: int, deadline: Deadline, healthy: bool
+        ) -> State:
+            """Takes one snapshot, then updates streaks and holds and prunes.
+
+            Returns the new state. A failure is logged and recorded in it, never raised:
+            the loop then retries after RETRY_SECONDS and reports unhealthy meanwhile.
+            """
+            keeper = StateKeeper(backup_fd, state)
+            progress = run_progress(settings, deadline, healthy)
+            try:
+                take_snapshot(settings, keeper, source_fd, backup_fd, progress)
+            except Stopped:
+                end_stopped_run(keeper, backup_fd)
+                raise
+            except RunFailed as failed:
+                reason = str(failed)
+            except Exception as error:  # noqa: BLE001 - a bug, see below
+                # A bug. Recorded like any failure, it keeps the retry an hour away and
+                # the container unhealthy, instead of a restart loop that copies the
+                # whole folder again every minute.
+                reason = f"unexpected error {error!r}; this is a bug in the config-backup script"
+            else:
+                return keeper.current
+            return record_failure(settings, keeper, reason)
+
+
+        def folder_refusal(backup_fd: int, source_fd: int) -> str | None:
+            """Why check_dedicated refuses the backup folder now, or None; it only reads."""
+            try:
+                check_dedicated(backup_fd, source_fd)
+            except ForeignFolder as refused:
+                return str(refused)
+            return None
+
+
+        def allow_deep_folders() -> None:
+            """Lets the walk follow folders down to MAX_FOLDER_DEPTH levels.
+
+            Python 3.12 and later keep Python frames off the C stack, so a high
+            recursion limit is safe: on python:3.13-alpine a recursion shaped like the
+            walk, 30,000 levels deep (90,000 frames, a handle held per level), ran fine
+            within this service's memory and pids limits. The open-file soft limit is
+            raised as far as the hard limit allows.
+            """
+            sys.setrecursionlimit(max(sys.getrecursionlimit(), RECURSION_LIMIT))
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft < OPEN_FILES_NEEDED:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(OPEN_FILES_NEEDED, hard), hard))
+
+
+        def same_filesystem(source_fd: int, backup_fd: int) -> bool:
+            # Proves a different filesystem, not a different physical disk.
+            return os.fstat(source_fd).st_dev == os.fstat(backup_fd).st_dev
+
+
+        class Service:
+            """The loop: checks health every POLL_SECONDS and takes a snapshot when one is due."""
+
+            def __init__(self, settings: Settings, started: float, source_fd: int, backup_fd: int) -> None:
+                self.settings = settings
+                self.started = started
+                self.source_fd = source_fd
+                self.backup_fd = backup_fd
+                self.state = load_state(backup_fd)
+                self.deadline = Deadline()
+                self.announcer = Announcer()
+                # A redeploy restarts every app at once; let them settle before copying.
+                # Waits use the monotonic clock, so a time sync cannot skip or stretch them.
+                self.startup_ends = time.monotonic() + settings.startup_delay_seconds
+                self.next_attempt = self.startup_ends
+                if self.state.run_started:
+                    self.state, failed = settle_unfinished_run(settings, self.state, backup_fd, source_fd)
+                    if failed:
+                        self.next_attempt = time.monotonic() + settings.retry_seconds
+                self.refusal: str | None = None
+
+            def poll(self) -> None:
+                now = time.time()
+                try:
+                    names = list_snapshots(self.backup_fd)
+                    on_same_filesystem = same_filesystem(self.source_fd, self.backup_fd)
+                    # Checked on every poll, so a refused folder is unhealthy from the first
+                    # health check, not only after the first run fails.
+                    refusal = folder_refusal(self.backup_fd, self.source_fd)
+                except OSError as error:
+                    self.announcer.report([f"the backup folder cannot be read ({error.strerror}). Check that disk"], now)
+                    return
+                except RunFailed as error:
+                    self.announcer.report([str(error)], now)
+                    return
+                if self.refusal and not refusal and self.state.last_failure == self.refusal:
+                    # The run was refused for this alone, and that is fixed: try again now
+                    # rather than an hour later, though never inside the startup delay.
+                    self.next_attempt = max(time.monotonic(), self.startup_ends)
+                self.refusal = refusal
+                problems = health_problems(now, names, self.state, self.settings, on_same_filesystem, self.started, refusal)
+                self.announcer.report(problems, now)
+                if not problems:
+                    self.deadline.push(now + 3 * self.settings.poll_seconds)
+                if time.monotonic() >= self.next_attempt and is_due(now, names, self.settings):
+                    self.run(healthy=not problems)
+
+            def run(self, healthy: bool) -> None:
+                self.state = run_once(self.settings, self.state, self.source_fd, self.backup_fd, self.deadline, healthy)
+                if self.state.last_failure:
+                    self.next_attempt = time.monotonic() + self.settings.retry_seconds
+
+
+        def serve(settings: Settings, started: float) -> None:
+            allow_deep_folders()
+            source_fd = os.open(SOURCE, FOLDER_FLAGS)
+            backup_fd = os.open(BACKUP, FOLDER_FLAGS)
+            log(
+                f"ENABLED: the config folder is copied into {settings.root} every day after "
+                f"{settings.hour:02}:{settings.minute:02} local time, keeping {settings.keep_daily} daily and "
+                f"{settings.keep_weekly} weekly snapshots. A snapshot that is due waits "
+                f"{settings.startup_delay_seconds // 60} minutes after a start"
+            )
+            service = Service(settings, started, source_fd, backup_fd)
+            while True:
+                try:
+                    service.poll()
+                except Exception as error:  # noqa: BLE001 - a bug, see below
+                    # Keep running on a bug: the deadline stops moving, so the container
+                    # turns unhealthy with this line as the reason.
+                    service.announcer.report(
+                        [f"unexpected error {error!r}; this is a bug in the config-backup script"], time.time()
+                    )
+                time.sleep(settings.poll_seconds)
+
+
+        def idle_unhealthy(message: str) -> None:
+            # Never pushes the deadline, so the container reports unhealthy until
+            # the cause is fixed and the container recreated.
+            while True:
+                log(message)
+                time.sleep(DAY_SECONDS)
+
+
+        def idle_disabled(settings: Settings) -> None:
+            log(
+                "DISABLED: CONFIG_BACKUP_ROOT is empty, so no snapshots are taken. To turn them on, "
+                "set it in the stack environment to an absolute path on a different disk from "
+                "CONFIG_ROOT and redeploy"
+            )
+            deadline = Deadline()
+            while True:
+                deadline.push(time.time() + 3 * settings.poll_seconds)
+                time.sleep(settings.poll_seconds)
+
+
+        def start() -> None:
+            started = time.time()
+            try:
+                settings = parse_settings(os.environ)
+            except SettingsError as error:
+                idle_unhealthy(f"SETTINGS: {error}")
+                return
+            if settings.enabled:
+                serve(settings, started)
+            else:
+                idle_disabled(settings)
+
+
+        def request_stop(signal_number: int, _frame: object) -> None:
+            raise Stopped(signal.Signals(signal_number).name)
+
+
+        def main() -> None:
+            signal.signal(signal.SIGTERM, request_stop)
+            signal.signal(signal.SIGINT, request_stop)
+            try:
+                start()
+            except Stopped as stop:
+                log(f"STOPPED: received {stop}; a run cut short is cleaned up at the next start")
+
+
+        if __name__ == "__main__":
+            main()
+
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared
@@ -1447,6 +3564,7 @@ services:
 # │  monitoring - Prometheus, Grafana, cAdvisor, Dozzle                          │
 # │  socket-proxy - Dozzle <-> docker-socket-proxy only; no route out            │
 # │  healer-proxy - gluetun-healer <-> its two Docker proxies only; no route out │
+# │  (none)     - config-backup has no network at all                            │
 # ╰──────────────────────────────────────────────────────────────────────────────╯
 
 networks:
@@ -1485,3 +3603,6 @@ networks:
 volumes:
   prometheus-data:
   grafana-data:
+  # Where config-backup keeps snapshots while CONFIG_BACKUP_ROOT is empty;
+  # it stays empty then, because the service idles.
+  config-backup:

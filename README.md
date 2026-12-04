@@ -24,6 +24,7 @@ Clone this repo onto a fresh NAS, follow the steps in order, and end up with the
 - **Watchtower** for automatic container updates (everything except gluetun — see below)
 - **Gitea** for self-hosted Git
 - **Observability stack**: Dozzle (logs), Prometheus + Grafana + cAdvisor + node-exporter (metrics)
+- **Config snapshots** (`config-backup`, opt-in): a nightly copy of the config folder onto another disk, 7 daily and 4 weekly versions
 
 ---
 
@@ -43,6 +44,7 @@ Clone this repo onto a fresh NAS, follow the steps in order, and end up with the
 | `monitoring` | Observability stack | prometheus, grafana, cadvisor, node-exporter, dozzle |
 | `socket-proxy` | Read-only Docker API for Dozzle (internal, no route out) | docker-socket-proxy, dozzle |
 | `healer-proxy` | Docker API for gluetun-healer: one read-only proxy, one that only starts/stops/restarts (internal, no route out) | healer-read-proxy, healer-write-proxy, gluetun-healer |
+| none | No network at all (`network_mode: none`) | config-backup |
 
 Each sensitive backend has its own tunnel network. The media servers are the most exposed apps in the stack, and on a shared network a compromised one could call Vaultwarden, Immich, Paperless or Gitea directly, skipping every control at the Cloudflare edge. When you add a tunneled service, give it its own network and add that network to `cloudflared`.
 
@@ -57,6 +59,7 @@ Network isolation only covers ports that are **not** published. Anything under `
 - ✅ Watchtower keeps every image current except gluetun, so fixes for internet-facing apps land without waiting for you
 - ✅ Dozzle reads the Docker API through `docker-socket-proxy`, which rejects every write. It can still read container environments, so it is not a secrets boundary
 - ✅ `gluetun-healer` repairs containers stranded by a gluetun restart without holding the Docker socket: it reads through one proxy and can only start, stop, restart or kill through a second. That still covers **every** container on the host, and like Dozzle it can read every container's environment
+- ✅ `config-backup` runs as root, because a usable copy must read every owner's files and keep them, but with every capability dropped except the four that needs, no network, a read-only root filesystem, no Docker socket and the config folder mounted read-only. It can read every secret under `CONFIG_ROOT`, and so can anyone with root on the backup disk
 - ✅ The Cloudflare tunnel token is passed by environment, so it stays out of process lists and command displays
 - ✅ Services depend on healthy upstream containers
 
@@ -137,6 +140,7 @@ Left at 0, the healer never restarts such a container (that would leave it exite
 - `recyclarr.yml` — Recyclarr quality profiles (API key placeholders on public repo)
 - `grafana/` — provisioning configs and dashboard JSONs
 - `tests/gluetun-healer/` — end-to-end and unit tests for the gluetun recovery (`run.sh` needs only Docker)
+- `tests/config-backup/` — unit and end-to-end tests for the config snapshots (`unit_test.py` needs only Python, its header shows how to run every case as root in a container; `run.sh` needs only Docker)
 - `Makefile` — operational targets (see below)
 - `README.md`
 
@@ -564,6 +568,98 @@ docker network connect mediaserver_monitoring <container_name>
 Then add a scrape job to `prometheus.yml` targeting that container.
 
 ---
+
+## Config snapshots (`config-backup`)
+
+`CONFIG_ROOT` holds every app's settings and databases. If it sits on a single disk with no redundancy, losing that disk loses all of it. `config-backup` copies the whole folder every night into dated snapshots on another disk while the apps keep running. Files unchanged since the previous night are hardlinked to the previous snapshot instead of copied again, so each extra snapshot costs only the space of what changed.
+
+### Turning it on
+
+Set `CONFIG_BACKUP_ROOT` in the stack environment (Portainer, or `.env`) to an **absolute** path of a **new, empty folder** on a **different disk** from `CONFIG_ROOT`, used for nothing else, for example `/path/to/config-snapshots`, and redeploy. Docker creates the folder if it is missing. The service makes it root-only (owner root, mode 0700). If the folder holds anything the service did not make, every run is refused, the container is unhealthy, and nothing at all is written there. So use a folder inside a disk, not the root of a disk or a share: system folders such as `lost+found`, or files a desktop file browser leaves behind, get it refused. Optionally set `CONFIG_BACKUP_TIME` (local `HH:MM`, default `05:30`).
+
+- Left empty (the default), the container idles: it logs `DISABLED`, reports healthy and copies nothing. It is still a root container with read access to `CONFIG_ROOT` and no network, plus an empty named volume `config-backup`.
+- A bare word such as `backups` makes Compose reject the whole stack. A relative path such as `./backups` would land inside the deploy's checkout, so the service refuses it and stays unhealthy with a `SETTINGS` line.
+- The backup disk needs a Linux filesystem such as ext4 or btrfs, which keeps owners, modes and times. Each run checks its copy and fails if any of them got lost.
+- Do not put `CONFIG_BACKUP_ROOT` inside the config folder (it is left out of the copy, with a log line; the config folder itself, or a folder above it, is refused), inside a folder another container mounts (that container could change the snapshots), or on a network share (owners, modes and hardlinks may not survive).
+- After changing the stack environment, check the first log line. If the variable ever drops out of the environment, the container goes back to `DISABLED` and **healthy**, and nothing tells you.
+
+### When it runs
+
+A snapshot is due once `CONFIG_BACKUP_TIME` has passed and no snapshot has been taken since. The default 05:30 is after Watchtower's 04:00 updates and the usual nightly maintenance of the apps. After any start of the container (a redeploy restarts every app at once) a due snapshot waits 15 minutes. A run that fails before publishing its snapshot is tried again every hour until one succeeds; one that fails after publishing (while pruning, say) has its snapshot, so nothing runs again before the next scheduled time, and the log's "Next attempt at" says when. A run still going after 6 hours is stopped and counts as failed. A run cut short by a kill or by running out of memory counts as failed at the next start (an `INTERRUPTED` line), unless it had already published, in which case a `COMPLETED` line finishes its bookkeeping. A clean stop (a redeploy, `docker stop`) is not a failure: the next start just waits the 15 minutes. If the clock is ever set back behind the newest snapshot, nothing runs until it catches up; if instead that snapshot was named while the clock ran ahead, move its folder out of `snapshots/` (needs root).
+
+### Where the versions live
+
+```
+/path/to/config-snapshots/          0700, root only
+  snapshots/2026-12-03_053000/      one complete copy per night, named by its local start time
+    .config-backup.json             what that run copied: counts per top-level folder, and what was unsettled, shrunk or left out
+  state.json                        holds and alerts; losing it never loses a snapshot
+  .partial/  .trash/                a run in progress, and trees being deleted
+```
+
+Each snapshot is a plain folder tree with every owner, group, mode, time and symlink of the original, and its hardlinks (with one exception under known limits), so a restore is a plain `cp -a`. Because the folder is root only, reading a snapshot needs root. Retention keeps the newest 7 snapshots plus the newest one of each of the last 4 ISO weeks. Only the rename of `.partial` to its dated name makes a snapshot exist, and a delete moves a tree to `.trash` first, so a container killed at any moment never leaves a half-made or half-deleted snapshot under a dated name.
+
+**Shrink protection.** If a night's copy has lost more than half of the entries or bytes of the previous one, as a whole or in a top-level folder (counted from 50 entries, and from 10 MiB for its size, `SHRINK_MIN_BYTES`), the previous snapshot is held for 30 days, so retention cannot rotate the last good copy away. If the whole folder shrank, the container is also unhealthy for 7 days and the log names the snapshot with the last full copy. Both release on their own; a deliberate big clean-up costs a month of one extra snapshot and, for the whole folder, a week of unhealthy.
+
+### What its health means
+
+| State | Meaning |
+|-------|---------|
+| healthy, log says `ENABLED` | The newest snapshot is under 36 hours old and nothing below applies |
+| healthy, log says `DISABLED` | `CONFIG_BACKUP_ROOT` is empty: **no backup is being taken** |
+| unhealthy, with an `UNHEALTHY:` line | That line gives the cause and what to do: no snapshot for 36 hours; the last run failed (disk full, read-only, I/O error, verification, a backup folder that holds anything else); the backup folder is on the same filesystem as the config folder; a folder kept changing throughout the copy three nights in a row; the whole folder shrank; the clock is behind; or the previous run never finished (killed, or out of memory: raise `mem_limit` if it repeats) |
+| unhealthy, last line `SETTINGS:` | A setting is invalid (for example a relative `CONFIG_BACKUP_ROOT`); the line says which and how to fix it |
+| unhealthy, no `PUBLISHED:` or `FAILED:` line after the last `STARTED:`, and no `UNHEALTHY:` line | A run is stuck, usually in a disk operation that does not return. Check both disks, then restart the container; the run is tried again |
+| exited | Docker could not mount `CONFIG_ROOT` (for example the disk or the folder a link points to is missing). **No backup is being taken**; treat it like unhealthy |
+
+Nothing sends a notification; the state shows in Portainer and `docker ps`, the reason in the container's log (Dozzle).
+
+### Copying databases while the apps run
+
+Each file is copied only while it is not changing: the copy is checked against the file before and after reading it, and any file modified within 2 seconds of being read is read again. After a top-level folder is copied, it is walked again, with growing pauses, until a whole walk finds nothing changed. A folder that settles is copied as it was at one moment: what you would have if every app had been killed then. SQLite and Postgres recover from that state by replaying their logs, so the copy opens as a crashed database would.
+
+A folder that never goes quiet (up to five walks) is kept anyway and named `UNSETTLED` in the log and the summary; its databases may need an earlier night's version. Three nights in a row of that for the same folder turns the container unhealthy until it settles once. Changes SQLite makes through its memory-mapped `-shm` file can be missed; that file is rebuilt when the database is opened. The kept versions, and the database dumps some apps make themselves (Immich dumps its database nightly), are the safety net.
+
+### Known limits
+
+- Between nights, a file whose size, modification time, mode, owner and group are all unchanged is linked to the previous copy without being read, so a change that keeps size and modification time is not picked up.
+- If the backup disk is not mounted, Docker creates `CONFIG_BACKUP_ROOT` on whatever lies underneath, possibly the system disk. Runs stop when free space there drops under 2 GB (`MIN_FREE_MB`); the same-filesystem check only catches it when that is also where `CONFIG_ROOT` lives. The check proves a different filesystem, not a different physical disk: on btrfs, two subvolumes of one filesystem look like different filesystems to it.
+- Fifos, sockets and device files are skipped (and counted), as are extended attributes and ACLs. Sparse files are copied in full.
+- Folders nested more than 1000 levels deep make the run fail, with a log line naming the top-level folder they are in. The walk holds three open files per level, so a host whose open-file limit for containers is low fails sooner, with a `FAILED:` line that names the folder and says "Too many open files (EMFILE)".
+- A file hardlinked between two different top-level folders that changes after the first of them was copied is stored as two files, each as it was when its folder was copied; a `SPLIT` line says so. The next quiet night joins them again.
+- A run keeps about half a kilobyte of memory per entry in the config folder, so the 512 MB `mem_limit` covers about 750,000 entries.
+- The snapshots are unencrypted and stay on the same machine; they do not replace an off-site backup.
+- Disabled and exited both mean no protection, and neither notifies.
+
+### Restoring
+
+All of this needs root on the host. Never point an app at a snapshot folder itself: its files are shared with the other snapshots.
+
+**One app**, for example after it corrupted its database:
+
+```bash
+# 1. Stop the app (and its database containers, if it has them).
+# 2. Move its live folder aside. Never copy a snapshot over a live folder: an
+#    old database next to a newer write-ahead log is how SQLite gets corrupted.
+mv /path/to/config/sonarr /path/to/config/sonarr.broken
+# 3. Copy the version you want back with cp -a, which keeps owners, modes,
+#    times and links. Some NAS vendors ship an rsync that drops owners and
+#    permissions; check yours before using it for this.
+cp -a /path/to/config-snapshots/snapshots/2026-12-03_053000/sonarr /path/to/config/sonarr
+# 4. Start the app. Delete sonarr.broken once it works.
+```
+
+**The whole folder**, when the disk under `CONFIG_ROOT` is gone: stop every stack that mounts the config folder (Portainer included, so this is done from a root shell), copy the newest snapshot to a fresh folder **outside** the backup folder, point `CONFIG_ROOT` (or the link it goes through) at the copy, and start the stacks again. A `CONFIG_ROOT` that points into the backup folder is refused.
+
+```bash
+cp -a /path/to/config-snapshots/snapshots/2026-12-03_053000 /path/to/new-config
+rm /path/to/new-config/.config-backup.json
+```
+
+If that last step is forgotten, the next runs leave the file out and log that it can be deleted.
+
+**Tests.** `tests/config-backup/unit_test.py` loads the script straight out of `docker-compose.yaml` and covers the schedule, the copy rules, publishing, retention, holds, state and health against real temporary folders. As an ordinary user it skips the cases that need root; its header shows how to run all of them as root in a container with the service's own flags. `tests/config-backup/run.sh` starts the service exactly as defined here, alone, against throwaway Docker volumes, and tries to break it: writers during the copy, kills at each step, a folder swapped for a symlink, a wiped or emptied config folder, a busy folder, a full disk, a stalled run, bad settings, a backup folder that is not its own. It judges every copy with its own manifests and checksums, needs only Docker, and takes about ten minutes.
+
 ---
 
 ## Watchtower

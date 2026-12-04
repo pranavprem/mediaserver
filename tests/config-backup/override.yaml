@@ -1,0 +1,33 @@
+# Test-only overrides for tests/config-backup/run.sh. The service, its user,
+# capabilities, network, read-only root, limits and script all come unchanged
+# from docker-compose.yaml (run.sh checks that with docker inspect). This file
+# only shortens time settings and points the two mounts at throwaway volumes
+# that run.sh creates and removes.
+services:
+  config-backup:
+    environment:
+      # 3 * POLL_SECONDS is how long the health deadline runs ahead. It must
+      # stay longer than the longest settle wait (8 s), as 180 s is in
+      # production, or a normal busy run would flap to unhealthy.
+      - POLL_SECONDS=3
+      - STARTUP_DELAY_SECONDS=${CB_TEST_STARTUP_DELAY_SECONDS:-1}
+      - RETRY_SECONDS=5
+      - MAX_RUN_SECONDS=${CB_TEST_MAX_RUN_SECONDS:-600}
+      # Two hours: longer than the one-hour step between test "nights".
+      - MAX_AGE_SECONDS=${CB_TEST_MAX_AGE_SECONDS:-7200}
+      - HOLD_SECONDS=90
+      - SHRINK_ALERT_SECONDS=20
+    volumes:
+      - source:/source:ro
+      - backup:/backup
+    healthcheck:
+      interval: 1s
+      start_period: 1s
+
+volumes:
+  source:
+    external: true
+    name: ${CB_TEST_SOURCE_VOLUME:?run tests/config-backup/run.sh}
+  backup:
+    external: true
+    name: ${CB_TEST_BACKUP_VOLUME:?run tests/config-backup/run.sh}
