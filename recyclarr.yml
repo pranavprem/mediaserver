@@ -38,30 +38,39 @@ sonarr:
         # - abe720fab2d27682adc2a735136cec02  # [Streaming Services] General
 
 ################################################################################
-## TRaSH Guides: HD Bluray + WEB (Radarr)
-## https://trash-guides.info/Radarr/radarr-setup-quality-profiles/#hd-bluray-web
+## TRaSH Guides: UHD Bluray + WEB (Radarr), with 1080p fallback.
+## Keep the original instance key and both profile names. Recyclarr adopts
+## existing IDs, so movies, lists and Seerr keep their profile assignments.
+## Portainer deploys only docker-compose.yaml. Keep its Radarr block in sync.
 ################################################################################
 radarr:
   hd-bluray-web:
     base_url: http://gluetun:7878
     api_key: __RADARR_API_KEY__
 
-    delete_old_custom_formats: true
-    replace_existing_custom_formats: true
-
+    # Old HD formats may still be in use by other profiles.
+    delete_old_custom_formats: false
     quality_definition:
       type: movie
 
     quality_profiles:
-      - trash_id: d1d67249d3890e49bc12e275d989a7e9  # HD Bluray + WEB
-        reset_unmatched_scores:
-          enabled: true
+      - name: Any
+        trash_id: 64fb5f9858489bdac2af690e27c8f42f
+        upgrade: &movie_upgrade
+          allowed: true
+          until_quality: Bluray-2160p
+        qualities: &movie_qualities
+          - {name: Remux-2160p, enabled: false}
+          - {name: Bluray-2160p}
+          - {name: WEB 2160p, qualities: [WEBDL-2160p, WEBRip-2160p]}
+          - {name: HDTV-2160p, enabled: false}
+          - {name: Remux-1080p, enabled: false}
+          - {name: Bluray-1080p}
+          - {name: WEB 1080p, qualities: [WEBDL-1080p, WEBRip-1080p]}
+        reset_unmatched_scores: {enabled: true}
 
-    custom_format_groups:
-      add:
-        - trash_id: f8bf8eab4617f12dfdbd16303d8da245  # [Required] Golden Rule HD
-
-      # Groups listed under `skip:` are synced by default by Recyclarr.
-      # Uncomment an entry if you want to stop syncing that group.
-      skip:
-        # - d9cc9a504e5ede6294c8b973aad4f028  # [Streaming Services] General
+      - name: HD Bluray + WEB
+        trash_id: 64fb5f9858489bdac2af690e27c8f42f
+        upgrade: *movie_upgrade
+        qualities: *movie_qualities
+        reset_unmatched_scores: {enabled: true}

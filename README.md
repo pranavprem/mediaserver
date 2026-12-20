@@ -506,29 +506,23 @@ If existing uploads still are not searchable after changing OCR settings, reproc
 
 ### Recyclarr
 
-One-shot setup / repair:
-```bash
-make setup-recyclarr
-```
+Portainer deploys `docker-compose.yaml` alone. When Recyclarr starts, it reads the
+API key from Radarr's read-only `config.xml` and syncs movies through Gluetun.
+The daily job uses that same embedded movie policy, then runs the existing
+Sonarr configuration from `/config` (WEB-1080p). This keeps the previous
+on-disk Radarr template from undoing the change.
 
-That target:
-- reads the live API keys from `CONFIG_ROOT/sonarr/config.xml` and `CONFIG_ROOT/radarr/config.xml`
-- renders the repo template to `CONFIG_ROOT/recyclarr/recyclarr.yml`
-- ensures the `recyclarr` container is running
-- runs `recyclarr state repair --adopt` so existing Sonarr/Radarr profiles can be adopted instead of colliding by name
-- runs `recyclarr sync` to apply the official TRaSH guide profiles
+The movie policy keeps the names `Any` and `HD Bluray + WEB` to preserve
+existing movie, list and Seerr assignments. Both use the UHD guide with
+Blu-ray and WEB at 2160p above their 1080p fallbacks. Upgrades target
+`Bluray-2160p`. Other profiles and monitoring flags are left alone. A profile
+sync does not start a library search.
 
-Preview adoption + sync without changing Sonarr/Radarr:
-```bash
-make recyclarr-preview
-```
-
-If you only want to refresh the rendered config and leave the actual sync for later:
-```bash
-make sync-recyclarr
-```
-
-The repo now uses official TRaSH quality profile IDs (`trash_id`) plus `custom_format_groups`, instead of hand-maintained quality ladders. Sonarr/Radarr are reached via `http://gluetun:8989` / `http://gluetun:7878`.
+Keep the embedded profile and `recyclarr.yml` aligned. Run
+`python3 tests/recyclarr/unit_test.py` to check them. For local Compose
+setups, `make recyclarr-preview` renders the template and previews both
+services without starting the scheduler. `make setup-recyclarr` applies both
+and starts the scheduler. The Portainer movie sync needs neither command.
 
 ---
 

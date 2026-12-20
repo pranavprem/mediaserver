@@ -1,7 +1,7 @@
 -include .env
 export
 
-.PHONY: up down restart logs ps portainer-up portainer-down portainer-restart portainer-logs portainer-ps update-seerr update-gluetun leak-scan sync-configs sync-prometheus sync-recyclarr recyclarr-preview setup-recyclarr setup-bazarr sync-grafana paperless-validate setup-paperless paperless-up paperless-down paperless-restart paperless-logs paperless-status paperless-health paperless-reset-perms paperless-backup paperless-superuser paperless-shell help
+.PHONY: up down restart logs ps portainer-up portainer-down portainer-restart portainer-logs portainer-ps update-seerr update-gluetun leak-scan sync-configs sync-prometheus render-recyclarr sync-recyclarr recyclarr-preview setup-recyclarr setup-bazarr sync-grafana paperless-validate setup-paperless paperless-up paperless-down paperless-restart paperless-logs paperless-status paperless-health paperless-reset-perms paperless-backup paperless-superuser paperless-shell help
 
 # Services that use network_mode: service:gluetun
 GLUETUN_DEPS = qbittorrent sabnzbd prowlarr radarr sonarr bazarr
@@ -73,8 +73,8 @@ sync-prometheus:
 	docker restart prometheus
 	@echo "✅ Prometheus config updated and restarted."
 
-# Render Recyclarr config with live API keys and ensure the container is running
-sync-recyclarr:
+# Keep rendering separate so a preview never starts the automatic movie sync.
+render-recyclarr:
 	@echo "♻️  Rendering recyclarr.yml → $(CONFIG_ROOT)/recyclarr/recyclarr.yml"
 	@test -n "$(CONFIG_ROOT)" && [ "$(CONFIG_ROOT)" != "/path/to/config" ] || (echo "❌ Set CONFIG_ROOT in .env first." && exit 1)
 	@test -f "$(CONFIG_ROOT)/sonarr/config.xml" || (echo "❌ Missing $(CONFIG_ROOT)/sonarr/config.xml. Start Sonarr first." && exit 1)
@@ -82,24 +82,18 @@ sync-recyclarr:
 	@mkdir -p $(CONFIG_ROOT)/recyclarr
 	@python3 scripts/render_recyclarr_config.py "$(CONFIG_ROOT)"
 	@chmod 600 $(CONFIG_ROOT)/recyclarr/recyclarr.yml
-	@docker compose up -d recyclarr
-	@echo "✅ Recyclarr config rendered and container ensured running."
 
-# Preview adoption + sync without changing Sonarr/Radarr
-recyclarr-preview: sync-recyclarr
-	@echo "🔍 Previewing Recyclarr state repair/adoption..."
-	@docker exec recyclarr recyclarr state repair --adopt --preview
-	@echo "🔍 Previewing Recyclarr sync..."
-	@docker exec recyclarr recyclarr sync --preview
-	@echo "✅ Preview complete."
+# A newly started container applies the embedded movie policy.
+sync-recyclarr: render-recyclarr
+	@docker compose up -d --no-deps recyclarr
 
-# One-shot Recyclarr setup: render config, adopt existing Arr state, then sync
-setup-recyclarr: sync-recyclarr
-	@echo "🛠️  Repairing Recyclarr state and adopting existing Arr resources..."
-	@docker exec recyclarr recyclarr state repair --adopt
-	@echo "♻️  Running Recyclarr sync..."
-	@docker exec recyclarr recyclarr sync
-	@echo "✅ Recyclarr profiles synced to Sonarr + Radarr."
+recyclarr-preview: render-recyclarr
+	@docker compose run --rm --no-deps --entrypoint recyclarr recyclarr sync --preview
+
+# Finish the manual sync before starting the scheduler to avoid concurrent writes.
+setup-recyclarr: render-recyclarr
+	@docker compose run --rm --no-deps --entrypoint recyclarr recyclarr sync
+	@docker compose up -d --no-deps recyclarr
 
 # One-shot Bazarr setup: start services, wire Sonarr/Radarr, and seed default subtitle profile
 setup-bazarr:

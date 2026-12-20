@@ -2901,6 +2901,75 @@ services:
       - TZ=${TZ}
     volumes:
       - ${CONFIG_ROOT}/recyclarr:/config
+      - type: bind
+        source: ${CONFIG_ROOT}/radarr/config.xml
+        target: /run/radarr.xml
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      radarr:
+        condition: service_healthy
+    # Portainer deploys only this file. Keep Sonarr on its existing config
+    # and schedule, and never run the old on-disk Radarr policy over this one.
+    entrypoint: ["/sbin/tini", "--", "/bin/bash", "-ec"]
+    command:
+      - |
+        umask 077
+        cat > /tmp/radarr.yml <<'PROFILE'
+        radarr:
+          hd-bluray-web:
+            base_url: http://gluetun:${RADARR_PORT:-7878}
+            api_key: !file /tmp/radarr.key
+
+            # Old HD formats may still be in use by other profiles.
+            delete_old_custom_formats: false
+            quality_definition:
+              type: movie
+
+            quality_profiles:
+              - name: Any
+                trash_id: 64fb5f9858489bdac2af690e27c8f42f
+                upgrade: &movie_upgrade
+                  allowed: true
+                  until_quality: Bluray-2160p
+                qualities: &movie_qualities
+                  - {name: Remux-2160p, enabled: false}
+                  - {name: Bluray-2160p}
+                  - {name: WEB 2160p, qualities: [WEBDL-2160p, WEBRip-2160p]}
+                  - {name: HDTV-2160p, enabled: false}
+                  - {name: Remux-1080p, enabled: false}
+                  - {name: Bluray-1080p}
+                  - {name: WEB 1080p, qualities: [WEBDL-1080p, WEBRip-1080p]}
+                reset_unmatched_scores: {enabled: true}
+
+              - name: HD Bluray + WEB
+                trash_id: 64fb5f9858489bdac2af690e27c8f42f
+                upgrade: *movie_upgrade
+                qualities: *movie_qualities
+                reset_unmatched_scores: {enabled: true}
+        PROFILE
+
+        cat > /tmp/sync-movies <<'SYNC'
+        set -eu
+        umask 077
+        sed -n 's|.*<ApiKey>\([[:alnum:]]\{1,\}\)</ApiKey>.*|\1|p' /run/radarr.xml > /tmp/radarr.key
+        if [ ! -s /tmp/radarr.key ]; then
+          echo "Missing Radarr API key in config.xml" >&2
+          exit 1
+        fi
+        exec recyclarr sync radarr --config /tmp/radarr.yml
+        SYNC
+
+        # Apply on deploy as well as daily. A transient provider outage
+        # must not prevent the regular Sonarr sync from starting.
+        for attempt in 1 2 3; do
+          bash /tmp/sync-movies && break
+          echo "Radarr sync failed (attempt $$attempt)" >&2
+          if [ "$$attempt" != 3 ]; then sleep 30; fi
+        done
+        echo "$$CRON_SCHEDULE bash /tmp/sync-movies; recyclarr sync sonarr" > /tmp/crontab
+        exec supercronic -passthrough-logs -no-reap /tmp/crontab
     networks:
       - media
       - downloads
