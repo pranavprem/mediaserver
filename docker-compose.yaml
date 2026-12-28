@@ -3448,7 +3448,8 @@ services:
       retries: 3
 
   watchtower:
-    image: containrrr/watchtower:latest
+    # Maintained fork; pin the reviewed release of this Docker-socket client.
+    image: nickfedor/watchtower:1.26.0
     container_name: watchtower
     environment:
       - TZ=${TZ}
@@ -3456,7 +3457,12 @@ services:
       - WATCHTOWER_SCHEDULE=${WATCHTOWER_SCHEDULE:-0 0 4 * * *}
       - WATCHTOWER_ROLLING_RESTART=false
       - WATCHTOWER_TIMEOUT=60s
-      - DOCKER_API_VERSION=${DOCKER_API_VERSION:-1.40}
+      # Negotiate the Docker API automatically; do not carry over the old 1.40 pin.
+      # Keep the old schedule and dependency behavior, even on a fresh deployment.
+      - WATCHTOWER_UPDATE_ON_START=false
+      - WATCHTOWER_UPDATE_ON_CONTAINER_START=false
+      - WATCHTOWER_CONTAINER_SCHEDULES=false
+      - WATCHTOWER_USE_COMPOSE_DEPENDS_ON=false
       - WATCHTOWER_INCLUDE_STOPPED=false
       # Watchtower updates every container on the host except gluetun (labelled
       # off above: recreating it strands everything sharing its network) and any
