@@ -464,7 +464,7 @@ Accessible via Cloudflare tunnel and on LAN at `http://NAS_IP:2283`.
 
 **Database image:** Immich Postgres uses the Immich-maintained `ghcr.io/immich-app/postgres` image with VectorChord/pgvector extensions. Keep the existing `${CONFIG_ROOT}/immich/postgres` volume mounted; do not recreate it during upgrades.
 
-**Updates:** Watchtower updates `immich-server` and `immich-machine-learning` as `release` moves. The database image is pinned to a tag and does not move by itself: when an Immich release asks for a newer `ghcr.io/immich-app/postgres` tag, bump it in `docker-compose.yaml` to match the release's own compose file, or the server will refuse to start.
+**Updates:** The server and machine-learning containers both track `v4` (v4.0.1 when this channel was selected). Watchtower can pick up point releases within that major version without automatically crossing into v5. For a major update, read the [Immich upgrade guide](https://docs.immich.app/install/upgrading/), verify a current database and media backup and update both tags together in `docker-compose.yaml`. The existing PostgreSQL 14 / VectorChord 0.4.3 image meets the v4 minimum; PostgreSQL 19 is a separate migration, not a simple tag replacement. See the [v4 migration guide](https://immich.app/blog/v4-migration). The server's `/cache` is persisted separately from the ML model cache. v4 may download new ML models on first use.
 
 **Mobile app:** Use your tunnel URL as server, or `http://NAS_IP:2283` for faster LAN uploads.
 
@@ -672,7 +672,7 @@ Any other container can opt out by carrying the same `enable=false` label in its
 
 After either one, containers from *other* compose projects that join gluetun with `network_mode: container:gluetun` are tied to a gluetun container that no longer exists and have no connectivity until they are recreated. Redeploy that project too, or set `GLUETUN_HEALER_RECREATE=1` to have [gluetun-healer](#automatic-recovery-after-a-gluetun-restart-gluetun-healer) do it.
 
-Watchtower pins `DOCKER_API_VERSION=1.40` so the stale upstream Docker client can still talk to modern Docker daemons. Without it, Watchtower may crash-loop with `client version 1.25 is too old`.
+Watchtower pins `DOCKER_API_VERSION=1.40` to work around the stale upstream Docker client. The original `containrrr/watchtower` project is archived. If updates stop, inspect Watchtower's logs in Portainer and check the host Docker Engine's minimum API version, registry pull errors, and the effective `WATCHTOWER_DISABLE_CONTAINERS` list. A daemon requiring an API newer than 1.40 will reject the default setting; check compatibility before changing it. Watchtower only checks the configured image tag; it cannot change the tag in Git or perform dependency migrations.
 
 Update gluetun manually:
 ```bash

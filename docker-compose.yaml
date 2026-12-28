@@ -3101,7 +3101,9 @@ services:
 # ╰──────────────────────────────────────────────────────────────────────────────╯
 
   immich-server:
-    image: ghcr.io/immich-app/immich-server:release
+    # Keep server and ML on the same major release channel (currently v4.0.1).
+    # Watchtower can pull v4 patches; major upgrades need a reviewed Git change.
+    image: ghcr.io/immich-app/immich-server:v4
     container_name: immich-server
     ports:
       - "2283:2283"
@@ -3116,6 +3118,8 @@ services:
       - TZ=${TZ}
     volumes:
       - ${IMMICH_UPLOAD_LOCATION}:/usr/src/app/upload
+      # Persistent cache for Immich v4; distinct from the ML model cache.
+      - ${CONFIG_ROOT}/immich/server-cache:/cache
       - /etc/localtime:/etc/localtime:ro
       # External libraries (read-only) - paths defined in .env
       - ${IMMICH_EXTERNAL_1:-/dev/null}:/mnt/external/library1:ro
@@ -3142,7 +3146,7 @@ services:
       start_period: 30s
 
   immich-machine-learning:
-    image: ghcr.io/immich-app/immich-machine-learning:release
+    image: ghcr.io/immich-app/immich-machine-learning:v4
     container_name: immich-machine-learning
     dns:
       - 8.8.8.8

@@ -86,7 +86,7 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 - Portainer: standalone bootstrap stack using `${CONFIG_ROOT}/portainer`; healthcheck disabled (no tools in container), port 9443 removed (conflicts with NAS)
 - Portainer should not be part of the stack it manages. Use `make portainer-up` once, then import `mediaserver` as a Git-backed stack named `mediaserver`.
 - qBit: password persistence was an issue (fixed 2026-03-03) — must set password via WebUI on first run
-- Immich: ML networking fixed by removing `internal: true` from immich network. Face detection + facial recognition running. Use the Immich-maintained Postgres image with VectorChord/pgvector; Watchtower updates the server and ML images; the Postgres image is pinned, so bump its tag to match the release's compose file when Immich asks for a newer one.
+- Immich: ML networking fixed by removing `internal: true` from immich network. Face detection + facial recognition running. Use the Immich-maintained Postgres image with VectorChord/pgvector; Watchtower updates the server and ML images within their shared `v4` tag; change both tags together for a reviewed major upgrade. PostgreSQL 14 / VectorChord 0.4.3 still meets v4 requirements; PostgreSQL 19 needs a separate planned migration. Keep media and database mounts intact; the server cache is separate from the ML model cache.
 - Cloudflare Tunnel routes: vault.yourdomain.com, photos.yourdomain.com, jellyfin, etc.
 - Vaultwarden: signups disabled, tunnel-only access (no LAN port exposed), HTTP internally (TLS at Cloudflare edge)
 - Prometheus: runs as user `nobody` — config files must be `chmod 644`
