@@ -197,13 +197,21 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes",
+          "unit": "Bps",
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
                 "color": "green",
                 "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
               }
             ]
           },
@@ -230,12 +238,64 @@
       "type": "stat",
       "targets": [
         {
-          "expr": "rate(node_network_receive_bytes_total{device!~\"lo|veth.*|br-.*|docker.*\"}[5m])",
+          "expr": "sum(rate(container_network_receive_bytes_total{id=\"/\",interface=~\"eth.*|en.*|bond.*\"}[5m]))",
           "legendFormat": "\u2193 RX"
         },
         {
-          "expr": "rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|br-.*|docker.*\"}[5m])",
+          "expr": "sum(rate(container_network_transmit_bytes_total{id=\"/\",interface=~\"eth.*|en.*|bond.*\"}[5m]))",
           "legendFormat": "\u2191 TX"
+        }
+      ],
+      "description": "Traffic on the host's own network ports. Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Composite temperature of each NVMe drive. Yellow from 70 \u00b0C, red from 85 \u00b0C; drives warn or throttle at about 90 \u00b0C.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "min": 20,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 85
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
+        }
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 7
+      },
+      "id": 5,
+      "title": "SSD Temperature (NVMe)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "label_replace(node_hwmon_temp_celsius{chip=~\"nvme_.*\",sensor=\"temp1\"}, \"drive\", \"$1\", \"chip\", \"nvme_(.*)\")",
+          "legendFormat": "{{drive}}"
         }
       ]
     },
@@ -245,7 +305,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 7
+        "y": 13
       },
       "id": 101,
       "title": "\ud83d\udd12 VPN & Downloads (gluetun + qBit + SABnzbd)",
@@ -260,18 +320,27 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100,
           "thresholds": {
+            "mode": "absolute",
             "steps": [
               {
                 "color": "green",
                 "value": null
               },
               {
+                "color": "yellow",
+                "value": 300
+              },
+              {
                 "color": "red",
-                "value": 80
+                "value": 500
               }
             ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
           }
         }
       },
@@ -279,7 +348,7 @@
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 8
+        "y": 14
       },
       "id": 10,
       "title": "CPU - Downloads",
@@ -289,7 +358,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"gluetun|qbittorrent|sabnzbd\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -298,24 +368,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 8
+        "y": 14
       },
       "id": 11,
       "title": "Memory - Downloads",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"gluetun|qbittorrent|sabnzbd\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"gluetun|qbittorrent|sabnzbd\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -324,14 +417,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 8
+        "y": 14
       },
       "id": 12,
       "title": "Network - Downloads",
@@ -345,7 +460,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"gluetun|qbittorrent|sabnzbd\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -353,7 +469,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 20
       },
       "id": 102,
       "title": "\ud83d\udce1 Arr Stack (Prowlarr + Sonarr + Radarr + Bazarr + Recyclarr)",
@@ -368,14 +484,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 15
+        "y": 21
       },
       "id": 20,
       "title": "CPU - Arr Stack",
@@ -385,7 +522,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"prowlarr|sonarr|radarr|bazarr|recyclarr\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -394,24 +532,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 15
+        "y": 21
       },
       "id": 21,
       "title": "Memory - Arr Stack",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"prowlarr|sonarr|radarr|bazarr|recyclarr\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"prowlarr|sonarr|radarr|bazarr|recyclarr\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -420,14 +581,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 15
+        "y": 21
       },
       "id": 22,
       "title": "Network - Arr Stack",
@@ -441,7 +624,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"prowlarr|sonarr|radarr|bazarr|recyclarr\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -449,7 +633,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 27
       },
       "id": 103,
       "title": "\ud83c\udfac Media Servers (Jellyfin + Plex + Jellyseerr)",
@@ -464,14 +648,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 28
       },
       "id": 30,
       "title": "CPU - Media Servers",
@@ -481,7 +686,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"jellyfin|plex|jellyseerr\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -490,24 +696,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 22
+        "y": 28
       },
       "id": 31,
       "title": "Memory - Media Servers",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"jellyfin|plex|jellyseerr\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"jellyfin|plex|jellyseerr\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -516,14 +745,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 22
+        "y": 28
       },
       "id": 32,
       "title": "Network - Media Servers",
@@ -537,7 +788,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"jellyfin|plex|jellyseerr\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -545,7 +797,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 28
+        "y": 34
       },
       "id": 104,
       "title": "\ud83d\udcf8 Immich (Photos)",
@@ -560,14 +812,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 29
+        "y": 35
       },
       "id": 40,
       "title": "CPU - Immich",
@@ -577,7 +850,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"immich-server|immich-machine-learning|immich-postgres|immich-redis\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -586,24 +860,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 29
+        "y": 35
       },
       "id": 41,
       "title": "Memory - Immich",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"immich-server|immich-machine-learning|immich-postgres|immich-redis\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"immich-server|immich-machine-learning|immich-postgres|immich-redis\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -612,14 +909,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 29
+        "y": 35
       },
       "id": 42,
       "title": "Network - Immich",
@@ -633,7 +952,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"immich-server|immich-machine-learning|immich-postgres|immich-redis\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -641,7 +961,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 35
+        "y": 41
       },
       "id": 105,
       "title": "\ud83d\udd10 Security & Services (Vaultwarden + Cloudflared)",
@@ -656,14 +976,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 36
+        "y": 42
       },
       "id": 50,
       "title": "CPU - Security",
@@ -673,7 +1014,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"vaultwarden|cloudflared\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -682,24 +1024,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 36
+        "y": 42
       },
       "id": 51,
       "title": "Memory - Security",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"vaultwarden|cloudflared\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"vaultwarden|cloudflared\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -708,14 +1073,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 36
+        "y": 42
       },
       "id": 52,
       "title": "Network - Security",
@@ -729,7 +1116,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"vaultwarden|cloudflared\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -737,7 +1125,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 48
       },
       "id": 106,
       "title": "\ud83d\udee0\ufe0f Management (Portainer + Watchtower + Gitea)",
@@ -752,14 +1140,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 43
+        "y": 49
       },
       "id": 60,
       "title": "CPU - Management",
@@ -769,7 +1178,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"portainer|watchtower|gitea\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -778,24 +1188,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 43
+        "y": 49
       },
       "id": 61,
       "title": "Memory - Management",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"portainer|watchtower|gitea\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"portainer|watchtower|gitea\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -804,14 +1237,36 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps"
+          "unit": "Bps",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 87500000
+              },
+              {
+                "color": "red",
+                "value": 112500000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 43
+        "y": 49
       },
       "id": 62,
       "title": "Network - Management",
@@ -825,7 +1280,8 @@
           "expr": "rate(container_network_transmit_bytes_total{name=~\"portainer|watchtower|gitea\"}[5m])",
           "legendFormat": "{{name}} \u2191"
         }
-      ]
+      ],
+      "description": "Yellow from 70% and red from 90% of a 1 Gbit/s link (87.5 and 112.5 MB/s)."
     },
     {
       "collapsed": false,
@@ -833,7 +1289,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 49
+        "y": 55
       },
       "id": 107,
       "title": "\ud83d\udcca Monitoring (Prometheus + Grafana + cAdvisor)",
@@ -848,14 +1304,35 @@
         "defaults": {
           "unit": "percent",
           "min": 0,
-          "max": 100
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 300
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 0,
-        "y": 50
+        "y": 56
       },
       "id": 70,
       "title": "CPU - Monitoring",
@@ -865,7 +1342,8 @@
           "expr": "rate(container_cpu_usage_seconds_total{name=~\"prometheus|grafana|cadvisor|node-exporter|dozzle\"}[5m]) * 100",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Percent of one CPU core, so 600 is the whole 6-CPU machine. Yellow: one container uses half the machine. Red: nearly all of it."
     },
     {
       "datasource": {
@@ -874,24 +1352,47 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "decbytes"
+          "unit": "decbytes",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 8000000000
+              },
+              {
+                "color": "red",
+                "value": 16000000000
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line+area"
+            }
+          }
         }
       },
       "gridPos": {
         "h": 6,
         "w": 8,
         "x": 8,
-        "y": 50
+        "y": 56
       },
       "id": 71,
       "title": "Memory - Monitoring",
       "type": "timeseries",
       "targets": [
         {
-          "expr": "container_memory_usage_bytes{name=~\"prometheus|grafana|cadvisor|node-exporter|dozzle\"}",
+          "expr": "container_memory_working_set_bytes{name=~\"prometheus|grafana|cadvisor|node-exporter|dozzle\"}",
           "legendFormat": "{{name}}"
         }
-      ]
+      ],
+      "description": "Memory the container really holds (working set; file cache is not counted). Yellow from 8 GB, red from 16 GB: about a quarter and a half of the host's memory."
     },
     {
       "datasource": {
@@ -927,7 +1428,7 @@
         "h": 6,
         "w": 8,
         "x": 16,
-        "y": 50
+        "y": 56
       },
       "id": 72,
       "title": "Prometheus Storage",
@@ -955,5 +1456,5 @@
   },
   "title": "VeryNAS Media Server",
   "uid": "verynas-mediaserver",
-  "version": 1
+  "version": 2
 }
