@@ -1,7 +1,7 @@
 -include .env
 export
 
-.PHONY: up down restart logs ps portainer-up portainer-down portainer-restart portainer-logs portainer-ps update-seerr update-gluetun leak-scan sync-configs sync-prometheus render-recyclarr sync-recyclarr recyclarr-preview setup-recyclarr setup-bazarr sync-grafana paperless-validate setup-paperless paperless-up paperless-down paperless-restart paperless-logs paperless-status paperless-health paperless-reset-perms paperless-backup paperless-superuser paperless-shell help
+.PHONY: up down restart logs ps portainer-up portainer-down portainer-restart portainer-logs portainer-ps update-seerr update-gluetun leak-scan sync-configs sync-prometheus render-recyclarr sync-recyclarr recyclarr-preview setup-recyclarr setup-bazarr paperless-validate setup-paperless paperless-up paperless-down paperless-restart paperless-logs paperless-status paperless-health paperless-reset-perms paperless-backup paperless-superuser paperless-shell help
 
 # Services that use network_mode: service:gluetun
 GLUETUN_DEPS = qbittorrent sabnzbd prowlarr radarr sonarr bazarr
@@ -61,7 +61,7 @@ portainer-ps:
 # ─── Config Sync ─────────────────────────────────────────────────────────────
 
 # Sync all repo configs to CONFIG_ROOT and restart affected services
-sync-configs: sync-prometheus sync-recyclarr sync-grafana
+sync-configs: sync-prometheus sync-recyclarr
 	@echo "✅ All configs synced."
 
 # Sync Prometheus config and restart
@@ -103,12 +103,6 @@ setup-bazarr:
 	@BAZARR_URL="$(BAZARR_DEFAULT_URL)" python3 scripts/setup_bazarr.py "$(CONFIG_ROOT)"
 	@echo "✅ Bazarr configured with default English + Spanish subtitles."
 	@echo "➡️  Next: add subtitle providers in Bazarr at $(BAZARR_DEFAULT_URL) for actual subtitle downloads."
-
-# Reload Grafana dashboards (provisioned from repo, restart picks up changes)
-sync-grafana:
-	@echo "📊 Reloading Grafana dashboards..."
-	docker restart grafana
-	@echo "✅ Grafana dashboards reloaded."
 
 # ─── Seerr Migration / Update ───────────────────────────────────────────────
 
@@ -277,7 +271,6 @@ help:
 	@echo "  recyclarr-preview    - Preview Recyclarr adoption + sync without changing Sonarr/Radarr"
 	@echo "  setup-recyclarr      - One-shot Recyclarr setup, adopt existing Arr state, and sync TRaSH profiles"
 	@echo "  setup-bazarr         - Start Bazarr, wire Sonarr/Radarr, and seed default English+Spanish subtitles"
-	@echo "  sync-grafana         - Reload Grafana dashboards from repo"
 	@echo "  setup-paperless      - Create Paperless dirs on NAS and start the document stack"
 	@echo "  paperless-up         - Start all Paperless services"
 	@echo "  paperless-down       - Stop all Paperless services"

@@ -27,11 +27,9 @@ example.env           # Template with all variables
 Makefile              # Operational targets (sync configs, update gluetun)
 prometheus.yml        # Prometheus scrape config (synced to NAS via make)
 recyclarr.yml         # TRaSH quality profiles (synced to NAS via make)
-grafana/
-  dashboards/         # mediaserver.json
-  provisioning/       # Auto-provisioning for Grafana datasources + dashboards
 tests/gluetun-healer/ # run.sh (end-to-end, needs only Docker) + unit_test.py for the gluetun recovery
 tests/config-backup/  # unit_test.py (script loaded from the compose file) + run.sh (end-to-end, needs only Docker) for the config snapshots
+tests/grafana/        # unit_test.py + run.sh (end-to-end, needs only Docker) for the Grafana datasource and dashboard embedded in the compose file
 README.md             # Comprehensive setup guide
 CLAUDE.md             # This file
 ```
@@ -49,7 +47,6 @@ make sync-recyclarr    # Render recyclarr.yml with live Arr API keys, ensure Rec
 make recyclarr-preview # Preview Recyclarr adoption + sync without changing Sonarr/Radarr
 make setup-recyclarr   # One-shot Recyclarr setup, adopt existing Arr state, and sync TRaSH profiles
 make setup-bazarr      # Start Bazarr, wire Sonarr/Radarr, and seed default English+Spanish subtitles
-make sync-grafana      # Restart Grafana to pick up dashboard changes
 make update-seerr      # Backup Jellyseerr config, fix ownership, pull Seerr, recreate request UI
 make update-gluetun    # Safe gluetun update: pull → stop dependents → recreate → wait healthy → restart dependents
 ```
@@ -90,7 +87,7 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 - Cloudflare Tunnel routes: vault.yourdomain.com, photos.yourdomain.com, jellyfin, etc.
 - Vaultwarden: signups disabled, tunnel-only access (no LAN port exposed), HTTP internally (TLS at Cloudflare edge)
 - Prometheus: runs as user `nobody` — config files must be `chmod 644`
-- Grafana: dashboards + provisioning files must be world-readable (`chmod 755` dirs, `chmod 644` files)
+- Grafana: the datasource, dashboard provider and dashboard JSON live inline in the `grafana` service's command (written at each start, then `exec /run.sh`). Never mount a path relative to the repo: under Portainer it resolves to `/data/compose/<id>/...` on the host, which Docker creates empty. They are in the command, not top-level `configs`, because Compose does not recreate a container when only a config's content changes. Every `$` in them is written `$$`
 - Recyclarr uses official TRaSH guide templates (`trash_id` quality profiles + `custom_format_groups`), and `make setup-recyclarr` auto-renders live API keys, adopts existing Arr state with `recyclarr state repair --adopt`, then syncs
 - Recyclarr reaches Arr services via `http://gluetun:<port>` because Sonarr/Radarr share gluetun's network namespace
 - Bazarr is bootstrapped by `scripts/setup_bazarr.py` plus `make setup-bazarr`, which wires live Sonarr/Radarr API keys, seeds a default English + Spanish subtitle profile, and enables `embeddedsubtitles` + `podnapisi` by default
@@ -104,7 +101,7 @@ Then add a scrape job to `prometheus.yml`.
 
 ## Pending Work
 - [ ] Verify live Recyclarr sync on the NAS after the next `make setup-recyclarr` run
-- [ ] Set up Grafana dashboards properly (provisioning is in place, dashboards need tuning)
+- [ ] Tune the Grafana dashboard's safe-window thresholds against real use
 - [ ] Verify current state of arr services on gluetun network (was reverted at one point)
 
 ## Important Lessons (Hard-Won)
