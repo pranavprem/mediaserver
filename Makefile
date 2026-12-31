@@ -4,7 +4,7 @@ export
 .PHONY: up down restart logs ps portainer-up portainer-down portainer-restart portainer-logs portainer-ps update-seerr update-gluetun leak-scan sync-configs sync-prometheus render-recyclarr sync-recyclarr recyclarr-preview setup-recyclarr setup-bazarr paperless-validate setup-paperless paperless-up paperless-down paperless-restart paperless-logs paperless-status paperless-health paperless-reset-perms paperless-backup paperless-superuser paperless-shell help
 
 # Services that use network_mode: service:gluetun
-GLUETUN_DEPS = qbittorrent sabnzbd prowlarr radarr sonarr bazarr
+GLUETUN_DEPS = qbittorrent sabnzbd prowlarr byparr radarr sonarr bazarr
 BAZARR_DEFAULT_URL ?= http://127.0.0.1:$(BAZARR_PORT)
 PAPERLESS_INTAKE_PATH ?= $(DOCUMENTS_ROOT)/consume
 JELLYSEERR_BACKUP_ROOT ?= $(CONFIG_ROOT)/backups

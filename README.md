@@ -13,6 +13,7 @@ Clone this repo onto a fresh NAS, follow the steps in order, and end up with the
 - Routes **download traffic** through ProtonVPN using `gluetun` + WireGuard
 - Uses both **torrents** (qBittorrent) and **Usenet** (SABnzbd) for downloads
 - Automates TV + Movies with Sonarr/Radarr, indexers managed by Prowlarr
+- **Byparr** solves Cloudflare's browser check for the indexers that need it (FlareSolverr-compatible, used by Prowlarr only)
 - Adds **Bazarr** for subtitle automation, with a default English + Spanish profile bootstrap
 - **Recyclarr** auto-syncs quality profiles from TRaSH guides
 - Request UI with **Seerr** driving Sonarr/Radarr (service/container kept as `jellyseerr` for compatibility)
@@ -34,7 +35,7 @@ Clone this repo onto a fresh NAS, follow the steps in order, and end up with the
 
 | Network | Purpose | Containers |
 |---------|---------|------------|
-| `downloads` | VPN-tunneled traffic | gluetun, qbittorrent, sabnzbd, prowlarr, radarr, sonarr, bazarr, recyclarr |
+| `downloads` | VPN-tunneled traffic | gluetun, qbittorrent, sabnzbd, prowlarr, byparr, radarr, sonarr, bazarr, recyclarr |
 | `media` | Media streaming & management | jellyfin, jellyseerr (Seerr), plex, recyclarr |
 | `proxy` | Cloudflare tunnel → media servers | cloudflared, jellyfin, jellyseerr (Seerr), plex |
 | `proxy-vault`, `proxy-photos`, `proxy-docs`, `proxy-git` | Cloudflare tunnel → one sensitive backend each | cloudflared plus vaultwarden / immich-server / paperless-webserver / gitea |
@@ -88,7 +89,7 @@ Nothing is touched until gluetun is running **and healthy**. Only label containe
 |-----------|--------------|
 | gluetun restarts or crashes | Every labelled container is restarted once gluetun is healthy |
 | The NAS reboots or the Docker daemon restarts | Docker starts everything at once, and a container whose turn comes before gluetun is up fails to start and is not retried. The healer starts those once gluetun is healthy |
-| A deploy replaces gluetun (new image, changed settings, Portainer's **Pull and redeploy**) | Compose recreates this stack's six containers itself. A labelled container from *another* compose project has to be recreated too: see `GLUETUN_HEALER_RECREATE` below |
+| A deploy replaces gluetun (new image, changed settings, Portainer's **Pull and redeploy**) | Compose recreates this stack's seven containers itself. A labelled container from *another* compose project has to be recreated too: see `GLUETUN_HEALER_RECREATE` below |
 | gluetun never becomes healthy, or is stopped or missing | Nothing is restarted. The stranded containers report `unhealthy`, and after 5 minutes so does `gluetun-healer`; its log says what it is waiting for. It clears by itself when gluetun turns healthy |
 
 **How long it takes.** At most one check interval (15 s) after gluetun reports healthy, plus the restart itself (Docker allows a container 10 s to stop). The containers are restarted in parallel. In the test suite, which uses a 3 s interval, everything was back 10 to 17 s after gluetun started.
@@ -97,7 +98,7 @@ Nothing is touched until gluetun is running **and healthy**. Only label containe
 
 Nothing sends a notification when a container reports unhealthy; it shows in Portainer and `docker ps`.
 
-**Healthchecks.** qBittorrent, SABnzbd, Prowlarr, Radarr, Sonarr and Bazarr also check that gluetun's `eth0` interface is present. On a stranded container the app still answers on `localhost`, which is why they used to report healthy while unreachable.
+**Healthchecks.** qBittorrent, SABnzbd, Prowlarr, Byparr, Radarr, Sonarr and Bazarr also check that gluetun's `eth0` interface is present. On a stranded container the app still answers on `localhost`, which is why they used to report healthy while unreachable.
 
 **A container from another compose project** that joins with `network_mode: "container:gluetun"` opts in with the label. The healthcheck line is optional and only makes its status honest:
 
@@ -389,6 +390,10 @@ SABnzbd listens on internal port **8080**. Since it uses `network_mode: service:
 ### Prowlarr — What it syncs
 
 Prowlarr syncs **indexers only** to Sonarr/Radarr. You must add download clients (qBit + SABnzbd) in Sonarr/Radarr manually.
+
+### Prowlarr — Indexers behind Cloudflare's browser check
+
+When an indexer fails with "Cloudflare protection detected", route it through `byparr`: in Prowlarr → Settings → Indexers, add an indexer proxy of type **FlareSolverr** with host `http://localhost:8191` and a tag, then put the same tag on each affected indexer and test it. `localhost` works because both containers share gluetun's network namespace; the port is not published anywhere else. Byparr raises the odds of getting through and promises nothing: an indexer can still refuse the VPN's address.
 
 ### Download client priority
 

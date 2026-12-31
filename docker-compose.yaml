@@ -2812,6 +2812,61 @@ services:
       timeout: 10s
       retries: 3
 
+  # ─── Cloudflare challenge solver for Prowlarr ───
+  # Some indexers sit behind Cloudflare's browser check, which Prowlarr cannot
+  # pass by itself. Byparr opens the page in a headless browser and hands the
+  # cookies back; it speaks the FlareSolverr API, so in Prowlarr it is added as
+  # an indexer proxy of type FlareSolverr with host http://localhost:8191 and
+  # a tag, and only indexers carrying that tag go through it.
+  #
+  # Cloudflare ties the cookies to the address that solved the challenge, so
+  # the solver has to leave through the same address as Prowlarr: it shares
+  # gluetun's network namespace like the other dependents. Its port is not
+  # published on gluetun, because only Prowlarr needs it.
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
+    container_name: byparr
+    labels:
+      - "gluetun-healer.enable=true"
+    network_mode: service:gluetun
+    environment:
+      - TZ=${TZ}
+      # The API has no login and fetches any URL it is given. Bound to
+      # loopback, it is reachable from the containers sharing gluetun's
+      # namespace and from nothing else on the downloads network.
+      - HOST=127.0.0.1
+    # A browser fed with pages from the internet: no mounts, no capabilities
+    # (the image already runs as an unprivileged user).
+    cap_drop:
+      - ALL
+    # Upstream's advice: browser profiles go to RAM instead of the disk
+    # holding Docker's data.
+    shm_size: 1gb
+    tmpfs:
+      - /tmp:exec,mode=1777,size=1G
+    # Not an upstream figure. Browsers that fail to close can pile up; with a
+    # ceiling the kernel ends them instead of the host running short. Equal
+    # swap limit: no swapping to disk on the way there. Both tmpfs mounts
+    # above count against it.
+    mem_limit: 2g
+    memswap_limit: 2g
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      # Replaces the image's own check, which loads a real page in a browser
+      # each time. /docs answers without starting one.
+      test: ["CMD-SHELL", "grep -q 'eth0:' /proc/net/dev && curl -fsS -o /dev/null http://localhost:8191/docs"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # The port opens only after a start-up download that can take a minute
+      # or more on a slow link.
+      start_period: 120s
+
   radarr:
     image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
