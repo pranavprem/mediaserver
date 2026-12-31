@@ -138,7 +138,7 @@ Left at 0, the healer never restarts such a container (that would leave it exite
 - `example.env` — template with all variables (no secrets)
 - `prometheus.yml` — Prometheus scrape config
 - `recyclarr.yml` — Recyclarr quality profiles (API key placeholders on public repo)
-- `grafana/` — provisioning configs and dashboard JSONs
+- `tests/grafana/` — checks for the Grafana datasource and dashboard embedded in `docker-compose.yaml`
 - `tests/gluetun-healer/` — end-to-end and unit tests for the gluetun recovery (`run.sh` needs only Docker)
 - `tests/config-backup/` — unit and end-to-end tests for the config snapshots (`unit_test.py` needs only Python, its header shows how to run every case as root in a container; `run.sh` needs only Docker)
 - `Makefile` — operational targets (see below)
@@ -539,17 +539,16 @@ and starts the scheduler. The Portainer movie sync needs neither command.
 - ⚠️ Prometheus runs as user `nobody` — config file must be world-readable (`chmod 644`)
 
 ### Grafana — Dashboards
-`http://NAS_IP:3333` — auto-provisions dashboards from `grafana/dashboards/` and datasource from `grafana/provisioning/`.
+`http://NAS_IP:3333` — the Prometheus datasource and the "VeryNAS Media Server" dashboard (container resources, host metrics, disk usage, NVMe temperature, each with its safe window drawn in) are provisioned automatically.
 
-Included dashboards:
-- **mediaserver.json** — container resources, host metrics, disk usage
+Both live inline in the `grafana` service in `docker-compose.yaml`, because that file is all Portainer deploys: a mount relative to the repo would be an empty folder on the host. To change the dashboard, edit the JSON there (write every `$` as `$$`), run the checks, and merge; the redeploy recreates Grafana with the new files.
 
-⚠️ Dashboard and provisioning files must be world-readable. If dashboards show "Not Found":
 ```bash
-chmod 755 grafana grafana/provisioning grafana/provisioning/dashboards grafana/provisioning/datasources grafana/dashboards
-chmod 644 grafana/dashboards/* grafana/provisioning/dashboards/* grafana/provisioning/datasources/*
-make sync-grafana
+python3 tests/grafana/unit_test.py   # the embedded files are well-formed
+tests/grafana/run.sh                 # a real Grafana provisions them (needs only Docker)
 ```
+
+`GRAFANA_ADMIN_PASSWORD` only applies when Grafana first creates its database; `example.env` shows how to reset the password later.
 
 ### Cross-compose monitoring
 

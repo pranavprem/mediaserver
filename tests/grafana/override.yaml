@@ -1,0 +1,6 @@
+# Test-only override for tests/grafana/run.sh. The image, entrypoint, inline
+# files and environment all come unchanged from docker-compose.yaml; this only
+# renames the container so the test cannot collide with a real `grafana`.
+services:
+  grafana:
+    container_name: grafana-test
