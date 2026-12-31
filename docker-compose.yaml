@@ -3594,15 +3594,21 @@ services:
     restart: unless-stopped
 
   # ─── Dashboards & Alerting ───
-  # Grafana's datasource, dashboard provider and dashboard are written from
-  # this file at every container start, because this file is all Portainer
-  # deploys: a mount relative to the repo (./grafana/...) resolves on the host
-  # to a folder that does not exist there, and Docker creates it empty.
+  # Grafana's datasource, dashboard provider, dashboard, alert rules and alert
+  # delivery are written from this file at every container start, because this
+  # file is all Portainer deploys: a mount relative to the repo (./grafana/...)
+  # resolves on the host to a folder that does not exist there, and Docker
+  # creates it empty.
   # They sit in the service's own command, not in top-level `configs`, so that
   # a change to any of them recreates the container; Compose leaves a
   # container alone when only a config's content changes.
-  # To edit one: change it below and write every `$` as `$$`.
-  # tests/grafana/unit_test.py checks the three files; run.sh starts Grafana.
+  # To edit one: change it below and write every `$` as `$$`. Grafana itself
+  # replaces `$name` in these files from its environment, so the alert rules
+  # hold no `$` at all. A rule removed here stays in Grafana, and Grafana does
+  # not let a provisioned rule be deleted in its pages: list its uid under
+  # `deleteRules:` in the rules file (README, "Grafana").
+  # tests/grafana/unit_test.py checks the files; run.sh starts Grafana, lets a
+  # real alert fire and checks that it is delivered.
   grafana:
     image: grafana/grafana:latest
     container_name: grafana
@@ -5098,6 +5104,333 @@ services:
           "version": 2
         }
         GRAFANA_FILE
+        mkdir -p /etc/grafana/provisioning/alerting
+        cat > /etc/grafana/provisioning/alerting/rules.yml <<'GRAFANA_FILE'
+        apiVersion: 1
+
+        groups:
+          - orgId: 1
+            name: nas
+            folder: NAS alerts
+            interval: 1m
+            rules:
+              - uid: nas-raid-degraded
+                title: RAID array degraded
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: '(node_md_disks_required - on(device) node_md_disks{state="active"}) + on(device) node_md_state{state="inactive"}'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: gt
+                            params: [0]
+                for: 5m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: critical
+                annotations:
+                  summary: "A RAID array has fewer working disks than it needs, or has stopped."
+                  description: "Open the NAS's storage page and check the disks. Avoid restarting the NAS while an array rebuilds."
+              - uid: nas-volume-missing
+                title: Data volume missing
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: '(count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"} offset 1d) - (count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"}) or vector(0))) and on() (up{job="node-exporter"} == 1)'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: gt
+                            params: [0]
+                for: 5m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: critical
+                annotations:
+                  summary: "A data volume that was mounted a day ago is not mounted now."
+                  description: "Check the NAS's storage page; apps whose folders are on it run without their data. This alert compares with a day ago, so it clears by itself after a day even if the volume is still missing."
+              - uid: nas-disk-almost-full
+                title: Disk almost full
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'node_filesystem_avail_bytes{mountpoint=~"/volume[0-9]+|/rootfs|/ugreen|/overlay"} / node_filesystem_size_bytes'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: lt
+                            params: [0.1]
+                for: 15m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "A disk has less than 10% of its space free."
+                  description: "The mountpoint label says which one. /volume1 and /volume2 hold your data; /rootfs, /ugreen and /overlay are the NAS's own system disk."
+              - uid: nas-ssd-hot
+                title: SSD too hot
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'node_hwmon_temp_celsius{chip=~"nvme_.*",sensor="temp1"}'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: gt
+                            params: [80]
+                for: 10m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "An NVMe SSD has been above 80 °C for 10 minutes."
+                  description: "Check the NAS's airflow and what is writing to the SSD. The chip label says which drive."
+              - uid: nas-memory-low
+                title: Memory almost used up
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: lt
+                            params: [0.1]
+                for: 15m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "Less than 10% of the NAS's memory has been available for 15 minutes."
+                  description: "The Memory by Container graph shows which container grew."
+              - uid: nas-container-unhealthy
+                title: Container unhealthy
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'max by (name) (container_health_state{name!=""} == bool 0)'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: gt
+                            params: [0]
+                for: 10m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "A container's own health check has failed for 10 minutes."
+                  description: "The name label says which one. Read its log in Dozzle; for gluetun-healer and config-backup the UNHEALTHY or SETTINGS line names the cause and the fix."
+              - uid: nas-target-down
+                title: Monitoring target down
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'up'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: lt
+                            params: [1]
+                for: 5m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "Prometheus has not been able to read one of its targets for 5 minutes."
+                  description: "The job label says which one. Its graphs and alerts are blind until it answers again."
+              - uid: nas-container-metrics-missing
+                title: Container metrics missing
+                condition: C
+                data:
+                  - refId: A
+                    relativeTimeRange:
+                      from: 300
+                      to: 0
+                    datasourceUid: prometheus
+                    model:
+                      refId: A
+                      expr: 'count(container_last_seen{name!=""}) or vector(0)'
+                      instant: true
+                      range: false
+                  - refId: C
+                    datasourceUid: __expr__
+                    model:
+                      refId: C
+                      type: threshold
+                      expression: A
+                      conditions:
+                        - evaluator:
+                            type: lt
+                            params: [1]
+                for: 15m
+                noDataState: OK
+                execErrState: Error
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "cAdvisor reports no containers, so the container graphs and the unhealthy-container alert are blind."
+                  description: "Restart the cadvisor container."
+        GRAFANA_FILE
+        # Where alerts are sent follows from the address alone, so one stack variable
+        # is the whole setting. The address is a secret: this script never prints it
+        # and the file below only names the variable, which Grafana fills in from its
+        # environment. Grafana then keeps the contact point in its own database, and
+        # its log can show the address when a send fails.
+        # The first pattern refuses anything but visible ASCII (a pasted space or line
+        # break); the Discord hosts are the ones Discord hands out webhook addresses
+        # on, since a Discord address treated as a plain webhook is accepted by
+        # Grafana and then rejected by Discord at every send.
+        case "$$GRAFANA_ALERT_WEBHOOK_URL" in
+          "") GRAFANA_ALERT_KIND= ;;
+          *[!!-~]*) GRAFANA_ALERT_KIND=refused ;;
+          https://hooks.slack.com/?*) GRAFANA_ALERT_KIND=slack ;;
+          https://discord.com/api/webhooks/?*|https://discordapp.com/api/webhooks/?*) GRAFANA_ALERT_KIND=discord ;;
+          https://ptb.discord.com/api/webhooks/?*|https://canary.discord.com/api/webhooks/?*) GRAFANA_ALERT_KIND=discord ;;
+          http://?*|https://?*) GRAFANA_ALERT_KIND=webhook ;;
+          *) GRAFANA_ALERT_KIND=refused ;;
+        esac
+        if [ "$$GRAFANA_ALERT_KIND" = refused ]; then
+          echo "GRAFANA_ALERT_WEBHOOK_URL is set but is not one http(s) address without spaces. Correct it or empty it in the stack's variables (its value is not shown here). Grafana is not started until then." >&2
+          exit 1
+        fi
+        export GRAFANA_ALERT_KIND
+        if [ -n "$$GRAFANA_ALERT_KIND" ]; then
+        cat > /etc/grafana/provisioning/alerting/delivery.yml <<'GRAFANA_FILE'
+        apiVersion: 1
+
+        contactPoints:
+          - orgId: 1
+            name: nas-alerts
+            receivers:
+              - uid: nas-alerts
+                type: $$GRAFANA_ALERT_KIND
+                settings:
+                  url: $$GRAFANA_ALERT_WEBHOOK_URL
+
+        policies:
+          - orgId: 1
+            receiver: nas-alerts
+            group_by: ['alertname']
+            group_wait: 30s
+            group_interval: 5m
+            repeat_interval: 24h
+        GRAFANA_FILE
+        else
+        # Without an address the alerts still show in Grafana. Emptying the variable
+        # has to stop delivery, and Grafana keeps what an earlier file gave it.
+        # Grafana refuses to start if a rule made by hand in its pages names this
+        # contact point directly; route by label or remove that rule first.
+        cat > /etc/grafana/provisioning/alerting/delivery.yml <<'GRAFANA_FILE'
+        apiVersion: 1
+
+        resetPolicies:
+          - 1
+
+        deleteContactPoints:
+          - orgId: 1
+            uid: nas-alerts
+        GRAFANA_FILE
+        fi
         exec /run.sh
     ports:
       - ${GRAFANA_PORT:-3333}:3000
@@ -5107,6 +5440,10 @@ services:
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_AUTH_ANONYMOUS_ENABLED=false
       - GF_INSTALL_PLUGINS=grafana-clock-panel
+      # Optional. A Slack or Discord webhook address, or any other http(s)
+      # address that accepts Grafana's webhook JSON. Empty: alerts only show
+      # in Grafana. It is a secret: anyone holding it can post to the channel.
+      - GRAFANA_ALERT_WEBHOOK_URL=${GRAFANA_ALERT_WEBHOOK_URL:-}
       - TZ=${TZ}
     volumes:
       # Named volume by default. Set GRAFANA_DATA to an absolute host path to
