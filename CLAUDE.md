@@ -29,7 +29,7 @@ prometheus.yml        # Prometheus scrape config (synced to NAS via make)
 recyclarr.yml         # TRaSH quality profiles (synced to NAS via make)
 tests/gluetun-healer/ # run.sh (end-to-end, needs only Docker) + unit_test.py for the gluetun recovery
 tests/config-backup/  # unit_test.py (script loaded from the compose file) + run.sh (end-to-end, needs only Docker) for the config snapshots
-tests/grafana/        # unit_test.py + run.sh (end-to-end, needs only Docker) for the Grafana datasource and dashboard embedded in the compose file
+tests/grafana/        # unit_test.py + run.sh (end-to-end, needs only Docker, about 10 minutes) for the Grafana datasource, dashboard and alerts embedded in the compose file
 README.md             # Comprehensive setup guide
 CLAUDE.md             # This file
 ```
@@ -88,6 +88,7 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 - Vaultwarden: signups disabled, tunnel-only access (no LAN port exposed), HTTP internally (TLS at Cloudflare edge)
 - Prometheus: runs as user `nobody` — config files must be `chmod 644`
 - Grafana: the datasource, dashboard provider and dashboard JSON live inline in the `grafana` service's command (written at each start, then `exec /run.sh`). Never mount a path relative to the repo: under Portainer it resolves to `/data/compose/<id>/...` on the host, which Docker creates empty. They are in the command, not top-level `configs`, because Compose does not recreate a container when only a config's content changes. Every `$` in them is written `$$`
+- Grafana alerts: eight rules in the same inline block (RAID, data volume missing, disk space, SSD temperature, memory, unhealthy container, target down, cAdvisor blind). They are sent only when `GRAFANA_ALERT_WEBHOOK_URL` (stack env, optional, a secret) is set; the command picks Slack, Discord or plain webhook from the address and refuses anything else. The provisioning file only names the variable, but Grafana keeps the address in its database and can log it when a send fails. Grafana also replaces `$name` inside provisioning files, so the rules hold no `$`. A removed rule needs a `deleteRules:` entry. They cannot report the NAS itself being down
 - Recyclarr uses official TRaSH guide templates (`trash_id` quality profiles + `custom_format_groups`), and `make setup-recyclarr` auto-renders live API keys, adopts existing Arr state with `recyclarr state repair --adopt`, then syncs
 - Recyclarr reaches Arr services via `http://gluetun:<port>` because Sonarr/Radarr share gluetun's network namespace
 - Bazarr is bootstrapped by `scripts/setup_bazarr.py` plus `make setup-bazarr`, which wires live Sonarr/Radarr API keys, seeds a default English + Spanish subtitle profile, and enables `embeddedsubtitles` + `podnapisi` by default
@@ -102,6 +103,7 @@ Then add a scrape job to `prometheus.yml`.
 ## Pending Work
 - [ ] Verify live Recyclarr sync on the NAS after the next `make setup-recyclarr` run
 - [ ] Tune the Grafana dashboard's safe-window thresholds against real use
+- [ ] Alerts: an outside check for "the NAS is down", and hard-disk health (SMART) metrics
 - [ ] Verify current state of arr services on gluetun network (was reverted at one point)
 
 ## Important Lessons (Hard-Won)

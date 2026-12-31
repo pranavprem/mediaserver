@@ -1,6 +1,38 @@
-# Test-only override for tests/grafana/run.sh. The image, entrypoint, inline
-# files and environment all come unchanged from docker-compose.yaml; this only
-# renames the container so the test cannot collide with a real `grafana`.
+# Test-only override for tests/grafana/run.sh. Grafana's image, entrypoint,
+# inline files and environment all come unchanged from docker-compose.yaml;
+# this renames the containers so the test cannot collide with the real ones
+# and adds what the alert checks need.
 services:
   grafana:
     container_name: grafana-test
+
+  # The stack's own Prometheus with the repo's scrape config. cadvisor and
+  # node-exporter are not started, so "Monitoring target down" really fires.
+  # The path is relative to the project directory, which is the repo root.
+  prometheus:
+    container_name: grafana-test-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  # Stands in for Slack: prints the body of every request it receives.
+  alert-sink:
+    image: python:3.13-alpine
+    container_name: grafana-test-alert-sink
+    entrypoint: ["python3", "-u", "-c"]
+    command:
+      - |
+        import http.server
+
+        class Sink(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                print("RECEIVED", body.decode("utf-8", "replace"), flush=True)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        http.server.HTTPServer(("0.0.0.0", 8080), Sink).serve_forever()
+    networks:
+      - monitoring

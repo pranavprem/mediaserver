@@ -138,7 +138,7 @@ Left at 0, the healer never restarts such a container (that would leave it exite
 - `example.env` — template with all variables (no secrets)
 - `prometheus.yml` — Prometheus scrape config
 - `recyclarr.yml` — Recyclarr quality profiles (API key placeholders on public repo)
-- `tests/grafana/` — checks for the Grafana datasource and dashboard embedded in `docker-compose.yaml`
+- `tests/grafana/` — checks for the Grafana datasource, dashboard and alerts embedded in `docker-compose.yaml`
 - `tests/gluetun-healer/` — end-to-end and unit tests for the gluetun recovery (`run.sh` needs only Docker)
 - `tests/config-backup/` — unit and end-to-end tests for the config snapshots (`unit_test.py` needs only Python, its header shows how to run every case as root in a container; `run.sh` needs only Docker)
 - `Makefile` — operational targets (see below)
@@ -538,15 +538,44 @@ and starts the scheduler. The Portainer movie sync needs neither command.
 - Retention: 30 days or 5 GB (whichever is hit first)
 - ⚠️ Prometheus runs as user `nobody` — config file must be world-readable (`chmod 644`)
 
-### Grafana — Dashboards
-`http://NAS_IP:3333` — the Prometheus datasource and the "VeryNAS Media Server" dashboard (container resources, host metrics, disk usage, NVMe temperature, each with its safe window drawn in) are provisioned automatically.
+### Grafana — Dashboards and Alerts
+`http://NAS_IP:3333` — the Prometheus datasource, the "VeryNAS Media Server" dashboard (container resources, host metrics, disk usage, NVMe temperature, each with its safe window drawn in) and the alert rules are provisioned automatically.
 
-Both live inline in the `grafana` service in `docker-compose.yaml`, because that file is all Portainer deploys: a mount relative to the repo would be an empty folder on the host. To change the dashboard, edit the JSON there (write every `$` as `$$`), run the checks, and merge; the redeploy recreates Grafana with the new files.
+They all live inline in the `grafana` service in `docker-compose.yaml`, because that file is all Portainer deploys: a mount relative to the repo would be an empty folder on the host. To change one, edit it there (write every `$` as `$$`), run the checks, and merge; the redeploy recreates Grafana with the new files.
 
 ```bash
 python3 tests/grafana/unit_test.py   # the embedded files are well-formed
-tests/grafana/run.sh                 # a real Grafana provisions them (needs only Docker)
+tests/grafana/run.sh                 # a real Grafana provisions them and delivers a real alert (needs only Docker, about 10 minutes)
 ```
+
+**Alerts** (folder "NAS alerts" in Grafana):
+
+| Alert | Fires when |
+|-------|-----------|
+| RAID array degraded | an array has fewer working disks than it needs, or has stopped, for 5 minutes |
+| Data volume missing | a data volume that was mounted a day ago is not mounted now (clears by itself after a day) |
+| Disk almost full | a data volume or the NAS's system disk has under 10% free, for 15 minutes |
+| SSD too hot | an NVMe drive stays above 80 °C for 10 minutes |
+| Memory almost used up | under 10% of memory is available for 15 minutes |
+| Container unhealthy | any container's own health check fails for 10 minutes |
+| Monitoring target down | Prometheus cannot read one of its targets for 5 minutes |
+| Container metrics missing | cAdvisor reports no containers for 15 minutes |
+
+A query that cannot run at all (Prometheus down) is reported as an alert too. To be told about them, set `GRAFANA_ALERT_WEBHOOK_URL` in the stack's variables to a Slack or Discord webhook address (or any http(s) address that takes Grafana's webhook JSON) and redeploy; the kind is picked from the address. A firing alert is repeated once a day until it clears. With the variable empty the alerts only show inside Grafana, and emptying it again removes the contact point and the route.
+
+The address is a secret. The compose file's script never prints it and the provisioning file only names the variable, but Grafana keeps the contact point in its database (a plain webhook address unencrypted) and its log can show the address when a send fails, so treat Grafana's data folder and its log (Dozzle shows it) accordingly. A value that is not one http(s) address without spaces keeps Grafana from starting: the container restarts in a loop and its log names the variable.
+
+Limits:
+- The alerts run on the NAS, so they cannot report the NAS itself being off or cut off from the internet; that needs a check from outside.
+- Hard-disk health (SMART) is not collected yet, and no rule covers a container that is stopped or restarting in a loop (only one whose health check fails).
+- Notification policies made by hand in Grafana are reset at each start: the compose file is the source. A rule made by hand that names the `nas-alerts` contact point directly keeps Grafana from starting once the address is emptied; route by label instead.
+- A rule removed from the compose file stays in Grafana, and Grafana does not let a provisioned rule be deleted in its pages. To remove one, take it out of the rules file and list it there once:
+
+  ```yaml
+  deleteRules:
+    - orgId: 1
+      uid: nas-ssd-hot
+  ```
 
 `GRAFANA_ADMIN_PASSWORD` only applies when Grafana first creates its database; `example.env` shows how to reset the password later.
 
