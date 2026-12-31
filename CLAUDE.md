@@ -7,6 +7,7 @@ This is Pranav's self-hosted media server stack running on a UGREEN NAS. It uses
 - **VPN:** Gluetun (all download clients route through VPN via `network_mode: service:gluetun`)
 - **Download Clients:** qBittorrent + SABnzbd (behind Gluetun)
 - **Arr Stack:** Sonarr, Radarr, Prowlarr, Bazarr (media automation)
+- **Cloudflare solver:** Byparr (FlareSolverr-compatible API, behind Gluetun) for Prowlarr indexers behind Cloudflare's browser check
 - **Media Servers:** Jellyfin + Plex
 - **Request UI:** Seerr (drives Sonarr/Radarr; Docker service/container name remains `jellyseerr` for compatibility)
 - **Photos:** Immich (Google Photos replacement)
@@ -56,7 +57,7 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 ## Network Architecture (isolated by function)
 | Network | Purpose | Key containers |
 |---------|---------|----------------|
-| `downloads` | VPN-tunneled traffic | gluetun, qbittorrent, sabnzbd, prowlarr, radarr, sonarr, bazarr, recyclarr |
+| `downloads` | VPN-tunneled traffic | gluetun, qbittorrent, sabnzbd, prowlarr, byparr, radarr, sonarr, bazarr, recyclarr |
 | `media` | Media streaming | jellyfin, jellyseerr (Seerr), plex, recyclarr |
 | `proxy` | Cloudflare tunnel → media servers | cloudflared, jellyfin, jellyseerr (Seerr), plex |
 | `proxy-vault` / `proxy-photos` / `proxy-docs` / `proxy-git` | Cloudflare tunnel → one sensitive backend each | cloudflared + vaultwarden / immich-server / paperless-webserver / gitea |
@@ -68,7 +69,9 @@ The Makefile reads `CONFIG_ROOT` from `.env` (via `include .env`). Prometheus is
 | `monitoring` | Observability | prometheus, grafana, cadvisor, node-exporter, dozzle |
 
 ## Key Configuration Notes
-- **Gluetun dependents** (qbittorrent, sabnzbd, prowlarr, radarr, sonarr, bazarr) use `network_mode: service:gluetun` — they share gluetun's network namespace and CANNOT publish their own ports
+- **Gluetun dependents** (qbittorrent, sabnzbd, prowlarr, byparr, radarr, sonarr, bazarr) use `network_mode: service:gluetun` — they share gluetun's network namespace and CANNOT publish their own ports
+- Byparr listens on `127.0.0.1:8191` inside gluetun's namespace and is not published: Prowlarr reaches it at `http://localhost:8191` (indexer proxy of type FlareSolverr, applied by tag). It must share Prowlarr's outgoing address, because Cloudflare ties the clearance to it. No mounts, no capabilities, 2 GB memory ceiling; its healthcheck uses `/docs` because the image's own check starts a browser. `tests/byparr/unit_test.py` guards the wiring and that the Makefile's `GLUETUN_DEPS` matches the compose file
+- Byparr's browser sits on the same loopback as the download apps. Measured on v3.1.1: a page's fetch/image/frame/script requests to loopback and private addresses are refused, but a navigation or an auto-submitted form POST gets through (blind, the page cannot read the answer), also to private addresses allowed by `FIREWALL_OUTBOUND_SUBNETS`. Hence: no login bypass for local addresses in any app behind gluetun, and the solver's tag only on indexers that need it
 - **gluetun-healer** (Python inline in `docker-compose.yaml`, tested by `tests/gluetun-healer/`): polls every 15s and, once gluetun is healthy, restarts labelled containers that started before gluetun did (they are on a dead namespace) and starts labelled ones whose last start failed. It decides by start times, never by healthchecks, gives up after 3 attempts per gluetun start, and reports unhealthy when anything stays unrecovered for 5 minutes (including gluetun being stopped). It reads through `healer-read-proxy` and writes through `healer-write-proxy` (start/stop/restart/kill of any container, nothing else)
 - Docker stores `network_mode: service:gluetun` / `container:gluetun` as gluetun's container ID. A gluetun *restart* is fixed by restarting the dependents; a gluetun *replacement* (any deploy that recreates it) needs them recreated. Compose does that for this stack; for another project's container it takes `GLUETUN_HEALER_RECREATE=1` (stack env, 0 or 1, off by default because it lets the write proxy create containers, which is root on the host) or a redeploy of that project
 - Dependent healthchecks also `grep eth0 /proc/net/dev`: on a stranded container `curl localhost` still succeeds, `eth0` is gone
