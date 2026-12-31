@@ -2823,6 +2823,16 @@ services:
   # the solver has to leave through the same address as Prowlarr: it shares
   # gluetun's network namespace like the other dependents. Its port is not
   # published on gluetun, because only Prowlarr needs it.
+  #
+  # The price of sharing the namespace, measured on v3.1.1: the browser
+  # refuses a page's background requests (fetch, images, frames, scripts) to
+  # loopback and private addresses, but a page can still send the browser
+  # itself there, as a plain GET or an auto-submitted form POST, without
+  # seeing the answer. That reaches every app on gluetun's loopback and every
+  # private address FIREWALL_OUTBOUND_SUBNETS lets out. So every app in this
+  # namespace must ask for its login or API key from local addresses too (no
+  # "disabled for local addresses", no "bypass authentication for
+  # localhost"), and only indexers that need the solver should get its tag.
   byparr:
     image: ghcr.io/thephaseless/byparr:latest
     container_name: byparr

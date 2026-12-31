@@ -395,6 +395,8 @@ Prowlarr syncs **indexers only** to Sonarr/Radarr. You must add download clients
 
 When an indexer fails with "Cloudflare protection detected", route it through `byparr`: in Prowlarr → Settings → Indexers, add an indexer proxy of type **FlareSolverr** with host `http://localhost:8191` and a tag, then put the same tag on each affected indexer and test it. `localhost` works because both containers share gluetun's network namespace; the port is not published anywhere else. Byparr raises the odds of getting through and promises nothing: an indexer can still refuse the VPN's address.
 
+⚠️ Byparr runs a real browser on whatever those indexers serve, inside the namespace the download apps share. The browser refuses a page's background requests to loopback and private addresses, but a page can still send it there with a plain link or an auto-submitted form (it cannot read the answer). Before tagging any indexer, make sure every app behind gluetun asks for its login from local addresses as well: Authentication **Enabled** rather than "Disabled for Local Addresses" in Prowlarr, Sonarr and Radarr, "Bypass authentication for clients on localhost" off and CSRF protection on in qBittorrent, the API key required in SABnzbd, a login in Bazarr. Tag only the indexers that need the solver.
+
 ### Download client priority
 
 In Sonarr/Radarr → Settings → Download Clients:
