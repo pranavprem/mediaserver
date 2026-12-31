@@ -5157,7 +5157,7 @@ services:
                     datasourceUid: prometheus
                     model:
                       refId: A
-                      expr: 'count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"} offset 1d) - (count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"}) or vector(0))'
+                      expr: '(count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"} offset 1d) - (count(node_filesystem_size_bytes{mountpoint=~"/volume[0-9]+"}) or vector(0))) and on() (up{job="node-exporter"} == 1)'
                       instant: true
                       range: false
                   - refId: C

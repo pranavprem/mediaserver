@@ -563,7 +563,7 @@ tests/grafana/run.sh                 # a real Grafana provisions them and delive
 
 A query that cannot run at all (Prometheus down) is reported as an alert too. To be told about them, set `GRAFANA_ALERT_WEBHOOK_URL` in the stack's variables to a Slack or Discord webhook address (or any http(s) address that takes Grafana's webhook JSON) and redeploy; the kind is picked from the address. A firing alert is repeated once a day until it clears. With the variable empty the alerts only show inside Grafana, and emptying it again removes the contact point and the route.
 
-The address is a secret. The compose file's script never prints it and the provisioning file only names the variable, but Grafana keeps the contact point in its database (a plain webhook address unencrypted) and its log can show the address when a send fails, so treat Grafana's data folder and its log (Dozzle shows it) accordingly. A value that is not one http(s) address without spaces keeps Grafana from starting: the container restarts in a loop and its log names the variable.
+The address is a secret. The compose file's script never prints it and the provisioning file only names the variable, but Grafana keeps the contact point in its database (a plain webhook address unencrypted) and its log can show the address when a send fails or the address is malformed, so treat Grafana's data folder and its log (Dozzle shows it) accordingly. A value that is not one http(s) address without spaces keeps Grafana from starting: the container restarts in a loop and its log names the variable.
 
 Limits:
 - The alerts run on the NAS, so they cannot report the NAS itself being off or cut off from the internet; that needs a check from outside.
